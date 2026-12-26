@@ -1,22 +1,23 @@
-
 #!/usr/bin/env python3
 """
 Import IBKR trades into SQLite from either Flex API XML or an IBKR HTML statement.
 
 Usage:
-    python v3_import_ibkr_trades.py --token <TOKEN> --query-id <QUERY_ID>
-    python v3_import_ibkr_trades.py --html-file /path/to/statement.htm
+    python v3_import_ibkr_trades.py --token <TOKEN> --query-id <QUERY_ID> [--db journal_v3.db]
+    python v3_import_ibkr_trades.py --html-file /path/to/statement.htm [--db journal_v3.db]
 """
 
 import argparse
+import logging
 import os
 import sqlite3
 import xml.etree.ElementTree as ET
-from collections import defaultdict
-from collections import deque
+from collections import defaultdict, deque
 from datetime import datetime
 from html.parser import HTMLParser
 from ibkr import fetch_flex_report
+
+logger = logging.getLogger(__name__)
 
 def r2(value: float) -> float:
     return round(float(value), 2)
@@ -80,12 +81,13 @@ def normalize_trade_row(symbol, dt_raw, qty_raw, trade_price=0.0, ib_commission=
 
 def aggregate_closed_trades(closed_rows):
     """
-    Aggregate closed trades with the same symbol, entry_datetime, exit_datetime into a single row.
-    Sums quantity and commission, computes weighted average entry/exit price.
+    Aggregate closed trades with the same symbol, direction, entry_datetime, exit_datetime
+    into a single row. Sums quantity and commission, computes weighted average entry/exit price.
     """
     grouped = defaultdict(list)
     for t in closed_rows:
-        key = (t["symbol"], t["entry_datetime"], t["exit_datetime"])
+        direction = (t.get("direction") or "long").strip().lower()
+        key = (t["symbol"], direction, t["entry_datetime"], t["exit_datetime"])
         grouped[key].append(t)
 
     aggregated = []
@@ -101,13 +103,13 @@ def aggregate_closed_trades(closed_rows):
             ib_commission = sum(x["ib_commission"] for x in group)
             aggregated.append({
                 "symbol": key[0],
-                "entry_datetime": key[1],
-                "exit_datetime": key[2],
+                "direction": key[1],
+                "entry_datetime": key[2],
+                "exit_datetime": key[3],
                 "entry_price": round(entry_price, 6),
                 "exit_price": round(exit_price, 6),
                 "quantity": sum(x["quantity"] for x in group),
                 "ib_commission": round(ib_commission, 6),
-                "direction": group[0].get("direction", "long"),
             })
     return aggregated
 
@@ -144,16 +146,31 @@ def init_db(db_path: str) -> None:
 
 
 def parse_trades_xml(xml: str):
+    """Parse <Trade> and <TradeConfirm> fills from an IBKR Flex XML report."""
     root = ET.fromstring(xml)
     out = []
-    for tr in root.iter("Trade"):
+    elements = list(root.iter("Trade")) + list(root.iter("TradeConfirm"))
+    for tr in elements:
         a = tr.attrib
+        qty_raw = a.get("quantity")
+        buy_sell = (a.get("buySell") or "").upper()
+        try:
+            qty_val = float(qty_raw or 0)
+        except ValueError:
+            continue
+        if qty_val == 0:
+            continue
+        if "SELL" in buy_sell and qty_val > 0:
+            qty_val = -qty_val
+        elif "BUY" in buy_sell and qty_val < 0:
+            qty_val = abs(qty_val)
+
         row = normalize_trade_row(
             symbol=a.get("symbol"),
             dt_raw=a.get("dateTime") or a.get("tradeDate"),
-            qty_raw=a.get("quantity"),
-            trade_price=a.get("tradePrice"),
-            ib_commission=a.get("ibCommission"),
+            qty_raw=qty_val,
+            trade_price=a.get("tradePrice") or a.get("price"),
+            ib_commission=a.get("ibCommission") or a.get("commission"),
         )
         if row:
             out.append(row)
@@ -503,12 +520,18 @@ def build_trade_rows(rows):
 # ...
 
 
+def _row_direction(r) -> str:
+    return (r.get("direction") or "long").strip().lower()
+
+
 def _row_exists(conn, r):
+    direction = _row_direction(r)
     row = conn.execute(
         """
         SELECT 1
         FROM trades
         WHERE symbol = ?
+          AND LOWER(COALESCE(direction, 'long')) = ?
           AND entry_datetime = ?
           AND ABS(quantity - ?) < 1e-9
           AND (
@@ -523,6 +546,7 @@ def _row_exists(conn, r):
         """,
         (
             r["symbol"],
+            direction,
             r["entry_datetime"],
             r["quantity"],
             r["exit_datetime"],
@@ -535,26 +559,28 @@ def _row_exists(conn, r):
 
 
 def _closed_position_exists(conn, r):
-        """Check if a matching closed position already exists for this open row.
+    """Check if a matching closed position already exists for this open row.
 
-        This is intentionally strict (quantity + entry_price match) so partial closes
-        don't suppress valid remaining open quantity for the same entry datetime.
+    This is intentionally strict (direction + quantity + entry_price match) so partial closes
+    don't suppress valid remaining open quantity for the same entry datetime.
+    """
+    direction = _row_direction(r)
+    row = conn.execute(
         """
-        row = conn.execute(
-                """
-                SELECT 1
-                FROM trades
-                WHERE symbol = ?
-                    AND entry_datetime = ?
-                    AND ABS(quantity - ?) < 1e-9
-                    AND ABS(entry_price - ?) < 1e-9
-                    AND exit_datetime IS NOT NULL
-                    AND exit_price IS NOT NULL
-                LIMIT 1
-                """,
-                (r["symbol"], r["entry_datetime"], r["quantity"], r["entry_price"]),
-        ).fetchone()
-        return row is not None
+        SELECT 1
+        FROM trades
+        WHERE symbol = ?
+          AND LOWER(COALESCE(direction, 'long')) = ?
+          AND entry_datetime = ?
+          AND ABS(quantity - ?) < 1e-9
+          AND ABS(entry_price - ?) < 1e-9
+          AND exit_datetime IS NOT NULL
+          AND exit_price IS NOT NULL
+        LIMIT 1
+        """,
+        (r["symbol"], direction, r["entry_datetime"], r["quantity"], r["entry_price"]),
+    ).fetchone()
+    return row is not None
 
 
 def _closed_key_exists(conn, r):
@@ -576,20 +602,22 @@ def _closed_key_exists(conn, r):
 
 
 def _matching_open_rows(conn, r):
-        """Return open rows for the same lot key (symbol + entry datetime + entry price)."""
-        return conn.execute(
-                """
-                SELECT id, quantity, ib_commission
-                FROM trades
-                WHERE symbol = ?
-                    AND entry_datetime = ?
-                    AND ABS(entry_price - ?) < 1e-9
-                    AND exit_datetime IS NULL
-                    AND exit_price IS NULL
-                ORDER BY id ASC
-                """,
-                (r["symbol"], r["entry_datetime"], r["entry_price"]),
-        ).fetchall()
+    """Return open rows for the same lot key (symbol + direction + entry datetime + entry price)."""
+    direction = _row_direction(r)
+    return conn.execute(
+        """
+        SELECT id, quantity, ib_commission
+        FROM trades
+        WHERE symbol = ?
+          AND LOWER(COALESCE(direction, 'long')) = ?
+          AND entry_datetime = ?
+          AND ABS(entry_price - ?) < 1e-9
+          AND exit_datetime IS NULL
+          AND exit_price IS NULL
+        ORDER BY id ASC
+        """,
+        (r["symbol"], direction, r["entry_datetime"], r["entry_price"]),
+    ).fetchall()
 
 
 def insert_trades(db_path: str, rows):
@@ -598,20 +626,22 @@ def insert_trades(db_path: str, rows):
     skipped = 0
     try:
         for r in rows:
-            # First, try to find an open trade to update
-            # Use tolerance-based comparison for entry_price to handle floating-point precision
+            direction = _row_direction(r)
+            # First, try to find a matching open trade to update.
+            # Use tolerance-based comparison for entry_price to handle floating-point precision.
             existing = conn.execute(
                 """
                 SELECT id, quantity, ib_commission FROM trades
                 WHERE symbol = ?
-                                    AND entry_datetime = ?
+                  AND LOWER(COALESCE(direction, 'long')) = ?
+                  AND entry_datetime = ?
                   AND ABS(entry_price - ?) < 1e-9
                   AND exit_datetime IS NULL
                   AND exit_price IS NULL
-                                ORDER BY id ASC
+                ORDER BY id ASC
                 LIMIT 1
                 """,
-                                (r["symbol"], r["entry_datetime"], r["entry_price"])
+                (r["symbol"], direction, r["entry_datetime"], r["entry_price"]),
             ).fetchone()
             if (
                 existing
@@ -664,17 +694,18 @@ def insert_trades(db_path: str, rows):
                                 r["exit_price"],
                                 r["quantity"],
                                 r["ib_commission"],
-                                r.get("direction", "long"),
+                                direction,
                             ),
                         )
                         inserted += cur.rowcount
                     except sqlite3.IntegrityError as e:
-                        print(f"[SKIP] IntegrityError for row: {r} ({e})")
+                        logger.warning("[SKIP] IntegrityError for row: %s (%s)", r, e)
                         skipped += 1
                     continue
 
-                # Full close (or overshoot due to rounding/noise): close the open leg in-place.
-                new_comm = open_comm + float(r.get("ib_commission") or 0)
+                # Full close: r["ib_commission"] from build_trade_rows already includes both
+                # allocated entry commission and exit commission — do NOT add open_comm again.
+                total_comm = r2(float(r.get("ib_commission") or 0))
 
                 # If this closed key already exists, updating the open row would violate UNIQUE.
                 # Keep the already-closed row and remove this stale open duplicate.
@@ -692,7 +723,7 @@ def insert_trades(db_path: str, rows):
                     (
                         r["exit_datetime"],
                         r["exit_price"],
-                        new_comm,
+                        total_comm,
                         open_qty,
                         open_id,
                     ),
@@ -759,13 +790,12 @@ def insert_trades(db_path: str, rows):
                         r["exit_price"],
                         r["quantity"],
                         r["ib_commission"],
-                        r.get("direction", "long"),
+                        direction,
                     ),
                 )
                 inserted += cur.rowcount
             except sqlite3.IntegrityError as e:
-                # If UNIQUE constraint fails, skip
-                print(f"[SKIP] IntegrityError for row: {r} ({e})")
+                logger.warning("[SKIP] IntegrityError for row: %s (%s)", r, e)
                 skipped += 1
                 continue
         conn.commit()
@@ -773,13 +803,17 @@ def insert_trades(db_path: str, rows):
         conn.close()
     return inserted, skipped
 
-# --- Merge open trades with same symbol and entry_datetime ---
+
+# --- Merge open trades with same symbol, direction, and entry_datetime ---
 def merge_open_trades(open_rows):
     merged = {}
     for t in open_rows:
-        key = (t["symbol"], t["entry_datetime"])
+        direction = _row_direction(t)
+        key = (t["symbol"], direction, t["entry_datetime"])
         if key not in merged:
-            merged[key] = dict(t)
+            row_copy = dict(t)
+            row_copy["direction"] = direction
+            merged[key] = row_copy
         else:
             m = merged[key]
             q1 = float(m.get("quantity") or 0)
@@ -794,3 +828,41 @@ def merge_open_trades(open_rows):
             m["entry_price"] = round((p1 * q1 + p2 * q2) / total_q, 6) if total_q else p1
             m["_from_partial_close"] = bool(m.get("_from_partial_close") or t.get("_from_partial_close"))
     return list(merged.values())
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Import IBKR trades into SQLite from Flex API XML or an IBKR HTML statement."
+    )
+    parser.add_argument("--token", help="IBKR Flex Web Service token")
+    parser.add_argument("--query-id", help="IBKR Flex query ID")
+    parser.add_argument("--html-file", help="Path to an IBKR Activity Statement HTML file")
+    parser.add_argument(
+        "--db",
+        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "journal_v3.db"),
+        help="Path to SQLite database (default: journal_v3.db)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.html_file:
+        rows = parse_trades_html(args.html_file)
+    elif args.token and args.query_id:
+        xml = fetch_flex_report(args.token, args.query_id)
+        rows = parse_trades_xml(xml)
+    else:
+        parser.error("Provide either --html-file or both --token and --query-id.")
+
+    init_db(args.db)
+    closed_rows, open_rows = build_trade_rows(rows)
+    closed_agg = aggregate_closed_trades(closed_rows)
+    open_merged = merge_open_trades(open_rows)
+    ins_closed, skip_closed = insert_trades(args.db, closed_agg)
+    ins_open, skip_open = insert_trades(args.db, open_merged)
+    print(
+        f"Imported into {args.db}: {ins_closed} closed, {ins_open} open "
+        f"(skipped {skip_closed + skip_open} duplicate rows)."
+    )
+
+
+if __name__ == "__main__":
+    main()

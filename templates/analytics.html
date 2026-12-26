@@ -2,16 +2,41 @@
 {% block content %}
 
 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:1rem;">
-  <h1 style="margin-bottom:0.5rem;"> Analytics</h1>
+  <h1 style="margin-bottom:0.5rem;">📊 Analytics</h1>
   <form method="get" style="display:flex;align-items:center;gap:0.6rem;color:var(--muted);font-size:0.9rem;font-weight:600;margin-bottom:0;">
     <label for="year-select">Year</label>
-    <select id="year-select" name="year" onchange="this.form.submit()" style="min-width:90px;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:0.2em 0.7em;font-size:1em;">
+    <select id="year-select" name="year" onchange="this.form.submit()" style="min-width:90px;background:var(--surface,var(--panel2));color:var(--text);border:1px solid var(--border);border-radius:6px;padding:0.2em 0.7em;font-size:1em;">
       {% for y in years %}
-        <option value="{{ y }}" {% if y == year %}selected{% endif %}>{{ y }}</option>
+        <option value="{{ y }}" {% if (y|string) == (year|string) %}selected{% endif %}>{{ 'All years' if y == 'all' else y }}</option>
       {% endfor %}
     </select>
   </form>
 </div>
+
+{% if analytics_summary %}
+<div class="stats-grid" style="margin-bottom:1.25rem;">
+  <div class="stat-card">
+    <div class="label">Closed Fills</div>
+    <div class="value">{{ analytics_summary.trades }}</div>
+    <div class="sub">{{ analytics_summary.wins }}W / {{ analytics_summary.losses }}L</div>
+  </div>
+  <div class="stat-card">
+    <div class="label">Win Rate</div>
+    <div class="value">{{ analytics_summary.win_rate }}%</div>
+    <div class="sub">{{ 'All time' if year == 'all' else year }}</div>
+  </div>
+  <div class="stat-card">
+    <div class="label">Net P&amp;L</div>
+    <div class="value {{ 'pos' if analytics_summary.total_pnl >= 0 else 'neg' }}">${{ '%.2f'|format(analytics_summary.total_pnl) }}</div>
+    <div class="sub">Fees: ${{ '%.2f'|format(analytics_summary.total_fees) }}</div>
+  </div>
+  <div class="stat-card">
+    <div class="label">Profit Factor</div>
+    <div class="value">{{ analytics_summary.profit_factor if analytics_summary.profit_factor is not none else '—' }}</div>
+    <div class="sub">Gross win / gross loss</div>
+  </div>
+</div>
+{% endif %}
 
 <div class="card">
   <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;">
@@ -56,27 +81,31 @@
 
 <div class="card" style="margin-top:2rem;">
   <h2>🚨 Worst Trades by Capital Impact</h2>
-  <p class="muted">These trades had the largest negative effect on your capital. Review them to spot sizing or execution issues.</p>
+  <p class="muted">These trades had the largest negative effect on your capital. Click any row to inspect its chart and journal.</p>
   <table>
     <thead>
       <tr>
         <th>Ticker</th>
+        <th>Dir</th>
         <th>Entry</th>
         <th>Exit</th>
         <th>Position Value</th>
         <th>P&amp;L</th>
         <th>Return %</th>
+        <th></th>
       </tr>
     </thead>
     <tbody>
       {% for t in worst_trades %}
       <tr>
-        <td>{{ t.ticker }}</td>
+        <td><strong>{{ t.ticker }}</strong></td>
+        <td><span class="badge {{ t.direction }}">{{ t.direction }}</span></td>
         <td>{{ t.entry_date[:10] if t.entry_date else '' }}</td>
         <td>{{ t.exit_date[:10] if t.exit_date else '' }}</td>
         <td>${{ '%.2f'|format(t.position_value) }}</td>
         <td class="{{ 'pos' if t.pnl >= 0 else 'neg' }}">${{ '%.2f'|format(t.pnl) }}</td>
-        <td>{{ '%.2f'|format(t.return * 100) }}%</td>
+        <td class="{{ 'pos' if t.return >= 0 else 'neg' }}">{{ '%.2f'|format(t.return * 100) }}%</td>
+        <td><a href="{{ url_for('v3_chart_view', trade_id=t.id) }}">chart</a></td>
       </tr>
       {% endfor %}
     </tbody>
@@ -87,6 +116,8 @@
   </div>
 </div>
 
+{{ group_table("By Month", by_month, "Month") }}
+{{ group_table("By Direction", by_direction, "Direction") }}
 {{ group_table("By Asset", by_asset, "Ticker") }}
 {{ group_table("By Setup", by_setup, "Setup") }}
 {{ group_table("By Emotion", by_emotion, "Emotion") }}
@@ -100,6 +131,8 @@
 <script>
   const tradeHistogram = {{ trade_histogram|tojson }};
   const datasets = {
+    "By-Month": {{ by_month|tojson }},
+    "By-Direction": {{ by_direction|tojson }},
     "By-Setup": {{ by_setup|tojson }},
     "By-Emotion": {{ by_emotion|tojson }},
     "By-Asset": {{ by_asset|tojson }},

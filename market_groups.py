@@ -1,34 +1,43 @@
 # --- Finviz market groups ---
-import json
+from concurrent.futures import ThreadPoolExecutor
 import html
-import re
-from flask import jsonify
-import requests
-from urllib.parse import quote
-from bs4 import BeautifulSoup
-import time
+import json
+import logging
 import random
-import pandas as pd
+import re
+import threading
+import time
+from urllib.parse import quote
+
+import requests
+from bs4 import BeautifulSoup
+
+logger = logging.getLogger(__name__)
 
 _FINVIZ_STOCK_URL = "https://finviz.com/stock"
 _FINVIZ_QUOTE_URL = "https://finviz.com/quote.ashx"
+
+_CACHE_LOCK = threading.Lock()
 _RELATIONS_CACHE = {}
 _RELATIONS_TTL = 1800
+_RELATIONS_ERROR_TTL = 60
 _RELATIONS_STALE_TTL = 86400
 
-_TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,8}$")
+_GROUPS_CACHE = {}
+_GROUPS_TTL = 300
+_GROUPS_STALE_TTL = 3600
+
+_MARKET_GROUPS_TOP10_CACHE = {}
+_MARKET_GROUPS_TOP10_TTL = 300
+
+_TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,10}$")
 _FINVIZ_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept-Language": "en-US,en;q=0.9",
 }
+_HTTP_SESSION = requests.Session()
+_HTTP_SESSION.headers.update(_FINVIZ_HEADERS)
 
-ETF_HINTS = {
-    'SPY','QQQ','IWM','VTI','XAR','ITA','PPA','UFO','IWO','KOMP','JEDI','IDEF',
-    'SMH','XLK','XLF','XLE','XLV','XLI','XLP','XLY','XLU','XLB','ARKK','IBIT','GLD','SLV'
-}
-
-_MARKET_GROUPS_TOP10_CACHE = {}
-_MARKET_GROUPS_TOP10_TTL = 300
 _FINVIZ_SCREENER_URL = (
     "https://finviz.com/screener"
     "?v=151&p=d"
@@ -37,6 +46,14 @@ _FINVIZ_SCREENER_URL = (
     "&ft=4&o=-perfytd"
     "&c=0,1,2,4,6,63,65,66,31,49,57,47"
 )
+
+
+def clear_market_groups_cache():
+    """Clear in-memory caches for Finviz groups, top-10, and stock relations."""
+    with _CACHE_LOCK:
+        _RELATIONS_CACHE.clear()
+        _GROUPS_CACHE.clear()
+        _MARKET_GROUPS_TOP10_CACHE.clear()
 
 def parse_group_from_href(raw_html, label, debug=False):
     pattern = rf">{label}</a>\s*:(.*?)(?:\|&nbsp;|\|\s*<a|</div>|</td>)"
@@ -185,15 +202,18 @@ def fetch_finviz_relations(ticker, debug=False):
         }
 
     now = time.time()
-    cached = _RELATIONS_CACHE.get(t)
-    if cached and now - cached[0] < _RELATIONS_TTL:
-        return cached[1]
+    with _CACHE_LOCK:
+        cached = _RELATIONS_CACHE.get(t)
+    if cached:
+        cached_ttl = _RELATIONS_TTL if cached[1].get("ok") else _RELATIONS_ERROR_TTL
+        if now - cached[0] < cached_ttl:
+            return cached[1]
 
     def _request_with_backoff(url, params):
         last_err = None
         for attempt in range(3):
             try:
-                resp = requests.get(
+                resp = _HTTP_SESSION.get(
                     url,
                     params=params,
                     headers=_FINVIZ_HEADERS,
@@ -254,14 +274,15 @@ def fetch_finviz_relations(ticker, debug=False):
         }
 
         if debug:
-            print(f"[fetch_finviz_relations] ticker={t} peers={peers} held_by={held_by}")
+            logger.debug("[fetch_finviz_relations] ticker=%s peers=%s held_by=%s", t, peers, held_by)
 
-        _RELATIONS_CACHE[t] = (now, payload)
+        with _CACHE_LOCK:
+            _RELATIONS_CACHE[t] = (now, payload)
         return payload
 
     except requests.exceptions.RequestException as e:
         # If live fetch fails, return stale cache when available instead of empty peers.
-        if cached and now - cached[0] < _RELATIONS_STALE_TTL:
+        if cached and cached[1].get("ok") and now - cached[0] < _RELATIONS_STALE_TTL:
             stale = dict(cached[1])
             stale["source"] = f"{stale.get('source')}_stale_cache"
             stale["error"] = f"live_fetch_failed: {e}"
@@ -274,7 +295,8 @@ def fetch_finviz_relations(ticker, debug=False):
             "source": "request_error",
             "error": str(e),
         }
-        _RELATIONS_CACHE[t] = (now, payload)
+        with _CACHE_LOCK:
+            _RELATIONS_CACHE[t] = (now, payload)
         return payload
 
     except Exception as e:
@@ -285,211 +307,61 @@ def fetch_finviz_relations(ticker, debug=False):
             "source": "parse_error",
             "error": str(e),
         }
-        _RELATIONS_CACHE[t] = (now, payload)
+        with _CACHE_LOCK:
+            _RELATIONS_CACHE[t] = (now, payload)
         return payload
 
-# def build_reciprocal_peer_rankings(tickers):
-#     tickers = [str(t).upper().strip() for t in tickers if str(t).strip()]
-#     tickers = list(dict.fromkeys(tickers))
-
-#     peer_map = {}
-#     peer_meta = {}
-
-#     print(fetch_finviz_relations("AAOI", debug=True))
-#     print(fetch_finviz_relations("CIEN", debug=True))
-#     print(fetch_finviz_relations("LITE", debug=True))
-#     print(fetch_finviz_relations("VIAV", debug=True))
-
-#     for t in tickers:
-#         rel = fetch_finviz_relations(t)
-#         peer_map[t] = set(rel.get("peers", []))
-#         peer_meta[t] = {
-#             "ok": rel.get("ok", True),
-#             "source": rel.get("source"),
-#             "error": rel.get("error"),
-#         }
-
-#     candidate_pool = set(tickers)
-#     for peers in peer_map.values():
-#         candidate_pool.update(peers)
-
-#     from collections import Counter
-#     cohort_frequency = Counter()
-#     for t in tickers:
-#         for p in peer_map.get(t, set()):
-#             cohort_frequency[p] += 1
-
-#     scored_map = {}
-#     reciprocal_map = {}
-
-#     for a in tickers:
-#         a_peers = peer_map.get(a, set())
-#         scored = []
-
-#         for b in candidate_pool:
-#             if b == a:
-#                 continue
-
-#             if b not in peer_map:
-#                 rel = fetch_finviz_relations(b)
-#                 peer_map[b] = set(rel.get("peers", []))
-#                 peer_meta[b] = {
-#                     "ok": rel.get("ok", True),
-#                     "source": rel.get("source"),
-#                     "error": rel.get("error"),
-#                 }
-
-#             b_peers = peer_map.get(b) or set()
-
-#             a_to_b = b in a_peers
-#             b_to_a = a in b_peers
-
-#             shared_peers = a_peers.intersection(b_peers)
-#             shared = len(shared_peers)
-#             union = len(a_peers.union(b_peers))
-#             jaccard = (shared / union) if union else 0.0
-#             overlap = (shared / min(len(a_peers), len(b_peers))) if a_peers and b_peers else 0.0
-
-#             freq = cohort_frequency.get(b, 0)
-
-#             supporter_count = 0
-#             for p in a_peers:
-#                 if p not in peer_map:
-#                     rel = fetch_finviz_relations(p)
-#                     peer_map[p] = set(rel.get("peers", []))
-#                     peer_meta[p] = {
-#                         "ok": rel.get("ok", True),
-#                         "source": rel.get("source"),
-#                         "error": rel.get("error"),
-#                     }
-
-#                 p_peers = peer_map.get(p) or set()
-#                 if b in p_peers:
-#                     supporter_count += 1
-
-#             score = 0.0
-
-#             if a_to_b and b_to_a:
-#                 score += 3.0
-#             elif a_to_b or b_to_a:
-#                 score += 1.25
-
-#             score += 0.60 * shared
-#             score += 3.00 * jaccard
-#             score += 0.75 * max(0, freq - 1)
-#             score += 0.35 * supporter_count
-
-#             if score <= 0:
-#                 continue
-
-#             reciprocal = bool(a_to_b and b_to_a)
-
-#             confirmed = bool(
-#                 reciprocal
-#                 or (freq >= 2 and shared >= 2)
-#                 or (freq >= 2 and overlap >= 0.35)
-#                 or (shared >= 3)
-#                 or (supporter_count >= 2)
-#             )
-
-#             scored.append({
-#                 "ticker": b,
-#                 "score": round(score, 3),
-#                 "reciprocal": reciprocal,
-#                 "confirmed": confirmed,
-#                 "shared_count": shared,
-#                 "jaccard": round(jaccard, 3),
-#                 "overlap": round(overlap, 3),
-#                 "cohort_frequency": freq,
-#                 "supporter_count": supporter_count,
-#                 "a_to_b": bool(a_to_b),
-#                 "b_to_a": bool(b_to_a),
-#                 "shared_peers": sorted(shared_peers)[:12],
-#                 "peer_ok": peer_meta.get(b, {}).get("ok", True),
-#                 "peer_source": peer_meta.get(b, {}).get("source"),
-#                 "peer_error": peer_meta.get(b, {}).get("error"),
-#             })
-
-#         scored.sort(
-#             key=lambda x: (
-#                 -x["score"],
-#                 -x["cohort_frequency"],
-#                 -x["supporter_count"],
-#                 not x["reciprocal"],
-#                 -x["overlap"],
-#                 -x["jaccard"],
-#                 -x["shared_count"],
-#                 x["ticker"],
-#             )
-#         )
-
-#         scored_map[a] = scored[:10]
-#         reciprocal_map[a] = [x["ticker"] for x in scored if x["reciprocal"]][:8]
-
-#     return {
-#         "peer_map": {k: sorted(v) for k, v in peer_map.items()},
-#         "peer_meta": peer_meta,
-#         "scored_map": scored_map,
-#         "reciprocal_map": reciprocal_map,
-#         "cohort_frequency": dict(cohort_frequency),
-#     }
-
-
-def fetch_finviz_groups_data(url="https://finviz.com/groups?g=industry&v=210&o=name"):
-    marker = 'window.FinvizInitGroupsPerformance('
-    r = requests.get(url, headers=_FINVIZ_HEADERS, timeout=30)
-    r.raise_for_status()
-    text = r.text
-    start = text.find(marker)
+def parse_finviz_groups_html(raw_html: str) -> list[dict]:
+    """Parse industry performance payload embedded in Finviz groups HTML."""
+    marker = "window.FinvizInitGroupsPerformance("
+    start = raw_html.find(marker)
     if start == -1:
         raise ValueError("Could not find window.FinvizInitGroupsPerformance payload in page HTML.")
     start += len(marker)
-    end = text.find('])', start)
+    end = raw_html.find("])", start)
     if end == -1:
         raise ValueError("Could not find end of Finviz groups payload.")
-    data = json.loads(text[start:end + 1])
+    data = json.loads(raw_html[start:end + 1])
     rows = []
     for item in data:
         rows.append({
-            'ticker_slug': html.unescape(item.get('ticker', '')),
-            'label': html.unescape(item.get('label', '')).replace('\u0026', '&'),
-            'screener_url': html.unescape(item.get('screenerUrl', '')).replace('\u0026', '&'),
-            '1w': float(item.get('perfW', 0) or 0),
-            '1d': float(item.get('perfT', 0) or 0),
-            '1m': float(item.get('perfM', 0) or 0),
-            '3m': float(item.get('perfQ', 0) or 0),
-            '6m': float(item.get('perfH', 0) or 0),
-            '1y': float(item.get('perfY', 0) or 0),
-            'ytd': float(item.get('perfYtd', 0) or 0),
+            "ticker_slug": html.unescape(item.get("ticker", "")),
+            "label": html.unescape(item.get("label", "")).replace("\u0026", "&"),
+            "screener_url": html.unescape(item.get("screenerUrl", "")).replace("\u0026", "&"),
+            "1w": float(item.get("perfW", 0) or 0),
+            "1d": float(item.get("perfT", 0) or 0),
+            "1m": float(item.get("perfM", 0) or 0),
+            "3m": float(item.get("perfQ", 0) or 0),
+            "6m": float(item.get("perfH", 0) or 0),
+            "1y": float(item.get("perfY", 0) or 0),
+            "ytd": float(item.get("perfYtd", 0) or 0),
         })
-    return sorted(rows, key=lambda x: x['label'])
+    return sorted(rows, key=lambda x: x["label"])
 
 
+def fetch_finviz_groups_data(
+    url: str = "https://finviz.com/groups?g=industry&v=210&o=name",
+    *,
+    force_refresh: bool = False,
+):
+    now = time.time()
+    with _CACHE_LOCK:
+        cached = _GROUPS_CACHE.get(url)
+    if cached and not force_refresh and (now - cached[0]) < _GROUPS_TTL:
+        return cached[1]
 
-def _clean_cell(text):
-    return " ".join((text or "").split()).strip()
+    try:
+        r = _HTTP_SESSION.get(url, headers=_FINVIZ_HEADERS, timeout=30)
+        r.raise_for_status()
+        rows = parse_finviz_groups_html(r.text)
+        with _CACHE_LOCK:
+            _GROUPS_CACHE[url] = (now, rows)
+        return rows
+    except Exception:
+        if cached and (now - cached[0]) < _GROUPS_STALE_TTL:
+            return cached[1]
+        raise
 
-def _is_data_row(cells):
-    if not cells or len(cells) < 2:
-        return False
-    first = _clean_cell(cells[0])
-    second = _clean_cell(cells[1]) if len(cells) > 1 else ""
-    if first.lower() in {"ticker", "company", "my presets", "order by", "filters"}:
-        return False
-    if not _TICKER_RE.match(first):
-        return False
-    if not second:
-        return False
-    return True
-
-def _extract_candidate_tables(html):
-    soup = BeautifulSoup(html, "html.parser")
-    candidates = []
-    for table in soup.find_all("table"):
-        text = table.get_text(" ", strip=True)
-        if "Ticker" in text and "Company" in text and "Performance (Year To Date)" in text:
-            candidates.append(table)
-    return candidates
 
 def _clean(text):
     return " ".join((text or "").split()).strip()
@@ -529,14 +401,26 @@ def _looks_like_result_row(cells):
 
 def fetch_market_group_top10(industry_slug):
     industry = (industry_slug or "").strip().lower()
+    if not industry:
+        return {
+            "industry": "",
+            "url": None,
+            "has_screener_react": False,
+            "has_quote_ashx": False,
+            "result_count": 0,
+            "refresh_init": {"page": None, "limit": None},
+            "parsed_count": 0,
+            "rows": [],
+        }
 
     now = time.time()
-    cached = _MARKET_GROUPS_TOP10_CACHE.get(industry)
+    with _CACHE_LOCK:
+        cached = _MARKET_GROUPS_TOP10_CACHE.get(industry)
     if cached and now - cached[0] < _MARKET_GROUPS_TOP10_TTL:
         return cached[1]
 
     url = _FINVIZ_SCREENER_URL.format(industry=quote(industry, safe=""))
-    resp = requests.get(url, headers=_FINVIZ_HEADERS, timeout=30)
+    resp = _HTTP_SESSION.get(url, headers=_FINVIZ_HEADERS, timeout=30)
     resp.raise_for_status()
     raw_html = resp.text
     soup = BeautifulSoup(raw_html, "html.parser")
@@ -591,49 +475,35 @@ def fetch_market_group_top10(industry_slug):
     parsed_rows.sort(key=lambda x: (x["rank"], x["ticker"]))
     parsed_rows = parsed_rows[:10]
 
-    tickers = [r["ticker"] for r in parsed_rows]
+    # Populate per-row peers and quote metrics concurrently (gentle worker cap
+    # to avoid tripping Finviz rate limits while keeping popups snappy).
+    if parsed_rows:
+        with ThreadPoolExecutor(max_workers=min(4, len(parsed_rows))) as pool:
+            rel_results = list(pool.map(lambda r: fetch_finviz_relations(r.get("ticker")), parsed_rows))
 
-    # Populate per-row peers so the popup can display "Related" tickers and build
-    # grouped peer clusters in the frontend.
-    for row in parsed_rows:
-        t = row.get("ticker")
-        rel = fetch_finviz_relations(t)
-        row["peers"] = rel.get("peers", []) if rel.get("ok") else []
-        row["peers_source"] = rel.get("source")
-        row["peers_error"] = rel.get("error")
-        # Enrich with metrics parsed from the quote page (same HTTP response, no
-        # extra network round-trip). Fill all fields that v=111 doesn't carry,
-        # and override volume/change/price when the screener returned 0/empty.
-        metrics = rel.get("metrics") or {}
-        for field in ("short_ratio", "atr", "high_52w", "perf_ytd"):
-            val = (metrics.get(field) or "").strip()
-            if val and val != "\u2014":
-                row[field] = val
+        for row, rel in zip(parsed_rows, rel_results):
+            row["peers"] = rel.get("peers", []) if rel.get("ok") else []
+            row["peers_source"] = rel.get("source")
+            row["peers_error"] = rel.get("error")
+            metrics = rel.get("metrics") or {}
+            for field in ("short_ratio", "atr", "high_52w", "perf_ytd"):
+                val = (metrics.get(field) or "").strip()
+                if val and val != "\u2014":
+                    row[field] = val
 
-        row["gaap_eps_quarterly"] = metrics.get("gaap_eps_quarterly") or []
-        row["sales_quarterly_mln"] = metrics.get("sales_quarterly_mln") or []
-        row["gaap_eps_annual"] = metrics.get("gaap_eps_annual") or []
-        row["sales_annual_mln"] = metrics.get("sales_annual_mln") or []
+            row["gaap_eps_quarterly"] = metrics.get("gaap_eps_quarterly") or []
+            row["sales_quarterly_mln"] = metrics.get("sales_quarterly_mln") or []
+            row["gaap_eps_annual"] = metrics.get("gaap_eps_annual") or []
+            row["sales_annual_mln"] = metrics.get("sales_annual_mln") or []
 
-        avg_volume = (metrics.get("avg_volume") or "").strip()
-        if avg_volume and avg_volume != "\u2014":
-            row["volume"] = avg_volume
-        for field in ("change", "price"):
-            val = (metrics.get(field) or "").strip()
-            screener_val = str(row.get(field, "")).strip()
-            if val and val != "\u2014" and screener_val in ("", "0", "0.00%", "\u2014"):
-                row[field] = val
-    #graph = build_reciprocal_peer_rankings(tickers)
-    #scored_map = graph["scored_map"]
-    #reciprocal_map = graph["reciprocal_map"]
-    #raw_peer_map = graph["peer_map"]
-
-    #for row in parsed_rows:
-    #    t = row["ticker"]
-    #    row["peers"] = raw_peer_map.get(t, [])
-    #    row["reciprocal_peers"] = reciprocal_map.get(t, [])
-    #    row["related_ranked"] = scored_map.get(t, [])
-    #    row["theme_related"] = [x["ticker"] for x in scored_map.get(t, [])[:8]]
+            avg_volume = (metrics.get("avg_volume") or "").strip()
+            if avg_volume and avg_volume != "\u2014":
+                row["volume"] = avg_volume
+            for field in ("change", "price"):
+                val = (metrics.get(field) or "").strip()
+                screener_val = str(row.get(field, "")).strip()
+                if val and val != "\u2014" and screener_val in ("", "0", "0.00%", "\u2014"):
+                    row[field] = val
 
     payload = {
         "industry": industry,
@@ -646,5 +516,6 @@ def fetch_market_group_top10(industry_slug):
         "rows": parsed_rows,
     }
 
-    _MARKET_GROUPS_TOP10_CACHE[industry] = (now, payload)
+    with _CACHE_LOCK:
+        _MARKET_GROUPS_TOP10_CACHE[industry] = (now, payload)
     return payload

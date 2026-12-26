@@ -1876,3 +1876,55 @@ input[type=number] {
   -moz-appearance: textfield;
 }
 
+/* Active navigation link */
+.nav .links a.active {
+  color: var(--primary);
+  background: var(--panel-hover);
+  border-radius: 8px;
+}
+
+/* Today highlight on Calendar */
+.cal-day.is-today {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+/* Clickable heatmap cells */
+.heatmap a.cell {
+  display: block;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+/* Journal form controls */
+.journal-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.journal-form input,
+.journal-form select,
+.journal-form textarea {
+  background: var(--panel2);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 0.5rem 0.65rem;
+  font: inherit;
+  font-size: 0.92rem;
+}
+
+.journal-form textarea {
+  resize: vertical;
+}
+
+button.shortcut-hint {
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.8rem;
+}
+
+

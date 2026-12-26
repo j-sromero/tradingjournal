@@ -4,14 +4,14 @@
 {% block content %}
 <div class="card">
   <h2 style="margin-top:0;">Choose input method</h2>
-  <p class="muted" style="margin-top:0;">Flex token/query ID are read from SQLite settings. This page does not edit credentials.</p>
+  <p class="muted" style="margin-top:0;">Flex token and query ID can be configured in <a href="{{ url_for('settings') }}">Settings</a>.</p>
 
   <p style="margin:0.5rem 0 1rem 0;">
     Flex status:
     {% if flex_configured %}
       <strong class="pos">Configured ✅</strong>
     {% else %}
-      <strong class="neg">Missing credentials ⚠️</strong>
+      <strong class="neg">Missing credentials ⚠️</strong> — <a href="{{ url_for('settings') }}">Configure in Settings</a>
     {% endif %}
   </p>
 

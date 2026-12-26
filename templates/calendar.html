@@ -2,12 +2,27 @@
 {% block content %}
 <div class="calendar-header">
   <a class="btn" href="?year={{ prev_y }}&month={{ prev_m }}">← Prev</a>
-  <h1>📅 {{ month_name }}</h1>
+  <div style="display:flex;align-items:center;gap:0.75rem;">
+    <h1 style="margin:0;">📅 {{ month_name }}</h1>
+    {% if year != today_y or month != today_m %}
+      <a class="btn" href="?year={{ today_y }}&month={{ today_m }}">Today</a>
+    {% endif %}
+  </div>
   <a class="btn" href="?year={{ next_y }}&month={{ next_m }}">Next →</a>
 </div>
-<p>Total month P&amp;L:
-  <strong class="{{ 'pos' if month_pnl >= 0 else 'neg' }}">${{ month_pnl }}</strong>
-</p>
+
+<div class="card" style="display:flex;gap:1.5rem;flex-wrap:wrap;align-items:center;padding:0.85rem 1.1rem;margin-bottom:1rem;">
+  <div><span class="muted">Month P&amp;L:</span> <strong class="{{ 'pos' if month_pnl >= 0 else 'neg' }}">${{ '%.2f'|format(month_pnl) }}</strong></div>
+  {% if month_summary %}
+  <div><span class="muted">Active P&amp;L Days:</span> <strong>{{ month_summary.trading_days }}</strong> <span class="muted">({{ month_summary.green_days }}G / {{ month_summary.red_days }}R · {{ month_summary.day_win_rate }}%)</span></div>
+  {% if month_summary.best_day %}
+  <div><span class="muted">Best Day:</span> <strong class="pos">${{ '%.2f'|format(month_summary.best_day[1]) }}</strong> <span class="muted">({{ month_summary.best_day[0] }})</span></div>
+  {% endif %}
+  {% if month_summary.worst_day %}
+  <div><span class="muted">Worst Day:</span> <strong class="neg">${{ '%.2f'|format(month_summary.worst_day[1]) }}</strong> <span class="muted">({{ month_summary.worst_day[0] }})</span></div>
+  {% endif %}
+  {% endif %}
+</div>
 
 <div class="calendar-grid">
   {% for d in ['Mon','Tue','Wed','Thu','Fri','Sat','Sun','Week'] %}
@@ -16,11 +31,18 @@
   {% for week in grid %}
     {% for day in week %}
       {% if day %}
-        <a href="{{ url_for('v3_trades_list', day=day.date) }}" class="cal-day {% if day.pnl > 0 %}pos-bg{% elif day.pnl < 0 %}neg-bg{% endif %}" title="View trades with activity on {{ day.date }}">
-          <div class="cal-num">{{ day.day }}</div>
+        <a href="{{ url_for('v3_trades_list', day=day.date) }}"
+           class="cal-day {% if day.pnl > 0 %}pos-bg{% elif day.pnl < 0 %}neg-bg{% endif %} {% if day.is_today %}is-today{% endif %}"
+           title="View trades on {{ day.date }}{% if day.macro_events %} · Macro: {{ day.macro_events|join(', ') }}{% endif %}">
+          <div class="cal-num" style="display:flex;justify-content:space-between;align-items:center;">
+            <span>{{ day.day }}</span>
+            {% if day.macro_events %}
+              <span title="High-impact macro: {{ day.macro_events|join(', ') }}" style="font-size:0.75rem;color:var(--yellow);">⚡</span>
+            {% endif %}
+          </div>
           {% if day.count %}
             {% if day.pnl != 0 %}
-              <div class="cal-pnl {{ 'pos' if day.pnl >= 0 else 'neg' }}">${{ day.pnl }}</div>
+              <div class="cal-pnl {{ 'pos' if day.pnl >= 0 else 'neg' }}">${{ '%.2f'|format(day.pnl) }}</div>
             {% else %}
               <div class="cal-pnl">&nbsp;</div>
             {% endif %}

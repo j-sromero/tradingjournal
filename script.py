@@ -1,57 +1,82 @@
+#!/usr/bin/env python3
+"""
+Capital-impact and position-sizing analysis for journal_v3.db.
+
+Usage:
+    python script.py [--db journal_v3.db] [--top 10] [--year 2026]
+"""
+
+import argparse
+import os
 import sqlite3
 import pandas as pd
 
-# Connect to the database
-conn = sqlite3.connect('journal.db')
 
-# Query all closed trades with required fields
-query = """
-SELECT id, ticker, direction, entry_date, exit_date, entry_price, exit_price, size, fees
-FROM trades
-WHERE status = 'closed'
-  AND exit_price IS NOT NULL
-  AND entry_price IS NOT NULL
-  AND size IS NOT NULL
-"""
-df = pd.read_sql_query(query, conn)
+def load_closed_trades(db_path: str, year: str | None = None) -> pd.DataFrame:
+    if not os.path.exists(db_path):
+        raise FileNotFoundError(f"Database not found: {db_path}")
 
-# Compute position value, P&L, and return for each trade
-results = []
+    query = """
+        SELECT
+            id,
+            symbol,
+            COALESCE(direction, 'long') AS direction,
+            entry_datetime,
+            exit_datetime,
+            entry_price,
+            exit_price,
+            quantity,
+            ib_commission
+        FROM trades
+        WHERE exit_datetime IS NOT NULL
+          AND exit_price IS NOT NULL
+          AND entry_price IS NOT NULL
+          AND quantity IS NOT NULL
+    """
+    params = []
+    if year:
+        query += " AND (substr(entry_datetime, 1, 4) = ? OR substr(exit_datetime, 1, 4) = ?)"
+        params.extend([year, year])
 
-for _, row in df.iterrows():
-    position_value = row['size'] * row['entry_price']
-    fees = row['fees'] if row['fees'] is not None else 0
+    with sqlite3.connect(db_path) as conn:
+        df = pd.read_sql_query(query, conn, params=params)
 
-    if row['direction'] == 'long':
-        pnl = (row['exit_price'] - row['entry_price']) * row['size'] - fees
-        ret = (row['exit_price'] - row['entry_price']) / row['entry_price']
-    else:
-        pnl = (row['entry_price'] - row['exit_price']) * row['size'] - fees
-        ret = (row['entry_price'] - row['exit_price']) / row['entry_price']
+    if df.empty:
+        return df
 
-    results.append({
-        'id': row['id'],
-        'ticker': row['ticker'],
-        'entry_date': row['entry_date'],
-        'exit_date': row['exit_date'],
-        'position_value': position_value,
-        'pnl': pnl,
-        'return': ret
-    })
+    direction_sign = df["direction"].str.lower().map(lambda d: -1.0 if d == "short" else 1.0)
+    df["position_value"] = (df["quantity"] * df["entry_price"]).abs()
+    df["fees"] = df["ib_commission"].fillna(0.0)
+    df["pnl"] = (df["exit_price"] - df["entry_price"]) * df["quantity"] * direction_sign - df["fees"]
+    df["return"] = ((df["exit_price"] - df["entry_price"]) * direction_sign) / df["entry_price"]
+    df["impact"] = df["position_value"] * df["return"]
+    return df
 
-trades = pd.DataFrame(results)
 
-# Impact = capital-weighted return
-trades['impact'] = trades['position_value'] * trades['return']
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Analyze worst trades by capital impact.")
+    parser.add_argument(
+        "--db",
+        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "journal_v3.db"),
+        help="Path to SQLite database (default: journal_v3.db)",
+    )
+    parser.add_argument("--top", type=int, default=10, help="Number of worst trades to print")
+    parser.add_argument("--year", help="Optional 4-digit year filter")
+    args = parser.parse_args(argv)
 
-# Worst trades by impact
-worst_trades = trades.nsmallest(10, 'impact')
+    trades = load_closed_trades(args.db, year=args.year)
+    if trades.empty:
+        print("No closed trades found.")
+        return
 
-# Sizing rule suggestion
-median_size = trades['position_value'].median()
+    worst_trades = trades.nsmallest(args.top, "impact")
+    median_size = trades["position_value"].median()
 
-print("Worst trades by capital impact:")
-print(worst_trades[['id', 'ticker', 'entry_date', 'exit_date',
-                    'position_value', 'pnl', 'return', 'impact']])
+    print(f"Worst {len(worst_trades)} trades by capital impact:")
+    cols = ["id", "symbol", "direction", "entry_datetime", "exit_datetime", "position_value", "pnl", "return", "impact"]
+    print(worst_trades[cols].to_string(index=False))
+    print(f"\nSuggested sizing rule: Cap position size at median = ${median_size:.2f}")
 
-print(f"\nSuggested sizing rule: Cap position size at median = {median_size:.2f}")
+
+if __name__ == "__main__":
+    main()

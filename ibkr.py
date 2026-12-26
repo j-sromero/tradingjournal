@@ -22,7 +22,8 @@ RETRYABLE_ERROR_CODES = {"1001", "1003", "1004", "1005", "1006", "1007", "1008",
 
 
 def _get(url):
-    with urllib.request.urlopen(url, timeout=30) as r:
+    req = urllib.request.Request(url, headers={"User-Agent": "TradingJournal/3.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
         return r.read().decode("utf-8")
 
 
@@ -39,6 +40,11 @@ def _xml_error(root: ET.Element) -> tuple[str, str]:
 
 def fetch_flex_report(token: str, query_id: str) -> str:
     """Two-step Flex API: request a report, then download it."""
+    token = (token or "").strip()
+    query_id = (query_id or "").strip()
+    if not token or not query_id:
+        raise ValueError("IBKR Flex token and query_id are required.")
+
     errors = []
 
     for base in FLEX_BASES:
@@ -132,9 +138,11 @@ def _is_close_only_execution(a: dict) -> bool:
         # No explicit open/close indicator — assume it's close-only if it's a SELL
         # (TradeConfirm XML often lacks these fields)
         return (a.get("buySell") or "").upper() == "SELL"
-    # Common values seen in broker exports.
-    close_tokens = ("CLOSE", "CLOSING", "C")
-    return any(tok in text.split() or tok in text for tok in close_tokens)
+    # Tokenize on whitespace and punctuation so "C" only matches standalone "C" or "C;P"
+    # and never false-matches words like "CANCEL" or "CASH".
+    tokens = [tok for tok in text.replace(";", " ").replace(",", " ").replace("/", " ").split() if tok]
+    close_tokens = {"CLOSE", "CLOSING", "C"}
+    return any(tok in close_tokens for tok in tokens)
 
 
 def parse_executions(xml_str: str):

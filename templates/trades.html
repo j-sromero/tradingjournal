@@ -1,14 +1,28 @@
 {% extends "base.html" %}
 {% block content %}
 
-<h1>{{ 'Trades'}}</h1>
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;margin-bottom:0.5rem;">
+  <h1 style="margin:0;">Trades</h1>
+  <button type="button" class="btn primary" id="open-add-trade">+ Add Trade</button>
+</div>
+
 <form class="filters" method="get">
   <div class="filters-main">
-    <input type="text" id="search-input" name="q" placeholder="Search ticker…  (press /)" value="{{ q }}">
+    <input type="text" id="search-input" name="q" placeholder="Search ticker, setup, tags…  (press /)" value="{{ q }}">
     <select name="status">
       <option value="">All statuses</option>
       <option value="open" {% if status=='open' %}selected{% endif %}>Open</option>
       <option value="closed" {% if status=='closed' %}selected{% endif %}>Closed</option>
+    </select>
+    <select name="direction">
+      <option value="">All directions</option>
+      <option value="long" {% if direction=='long' %}selected{% endif %}>Long</option>
+      <option value="short" {% if direction=='short' %}selected{% endif %}>Short</option>
+    </select>
+    <select name="outcome">
+      <option value="">All outcomes</option>
+      <option value="win" {% if outcome=='win' %}selected{% endif %}>Winners</option>
+      <option value="loss" {% if outcome=='loss' %}selected{% endif %}>Losers</option>
     </select>
     <select name="year">
       <option value="">All years</option>
@@ -16,72 +30,53 @@
         <option value="{{ ystr }}" {% if year==ystr %}selected{% endif %}>{{ ystr }}</option>
       {% endfor %}
     </select>
+    <select name="sort" aria-label="Sort trades">
+      <option value="date_desc" {% if sort=='date_desc' %}selected{% endif %}>Newest first</option>
+      <option value="date_asc" {% if sort=='date_asc' %}selected{% endif %}>Oldest first</option>
+      <option value="pnl_desc" {% if sort=='pnl_desc' %}selected{% endif %}>Highest P&amp;L</option>
+      <option value="pnl_asc" {% if sort=='pnl_asc' %}selected{% endif %}>Lowest P&amp;L</option>
+      <option value="pct_desc" {% if sort=='pct_desc' %}selected{% endif %}>Best Return %</option>
+      <option value="pct_asc" {% if sort=='pct_asc' %}selected{% endif %}>Worst Return %</option>
+      <option value="value_desc" {% if sort=='value_desc' %}selected{% endif %}>Largest Position</option>
+      <option value="ticker_asc" {% if sort=='ticker_asc' %}selected{% endif %}>Ticker A→Z</option>
+    </select>
     <button class="btn filter-icon-btn" type="submit" aria-label="Apply filters" title="Apply filters">
       <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
         <path d="M3 5h18l-7 8v5l-4 2v-7L3 5z" fill="currentColor"></path>
       </svg>
     </button>
+    {% if q or status or direction or outcome or year or selected_day or sort != 'date_desc' %}
+      <a class="btn" href="{{ url_for('v3_trades_list') }}">Reset</a>
+    {% endif %}
   </div>
-  {% if raw_group_active %}
-    <a class="btn" href="{{ url_for('v3_trades_list', q=q, status=status, day=selected_day, merge_open=merge_open) }}#row-{{ raw_group_anchor }}">Back to grouped view</a>
-  {% else %}
-    <label class="merge-toggle">
-      <input type="checkbox" name="merge_open" value="1" {% if merge_open %}checked{% endif %} onchange="this.form.submit()">
-      <span class="merge-toggle__switch" aria-hidden="true"></span>
-      <span class="merge-toggle__text">Merge add-ons on open trades</span>
-    </label>
-  {% endif %}
+  <label class="merge-toggle">
+    <input type="checkbox" name="merge_open" value="1" {% if merge_open %}checked{% endif %} onchange="this.form.submit()">
+    <span class="merge-toggle__switch" aria-hidden="true"></span>
+    <span class="merge-toggle__text">Merge add-ons on open trades</span>
+  </label>
   {% if selected_day %}<input type="hidden" name="day" value="{{ selected_day }}">{% endif %}
-  {% if show_individual %}<input type="hidden" name="raw" value="1">{% endif %}
-  {% if selected_campaign %}<input type="hidden" name="campaign" value="{{ selected_campaign }}">{% endif %}
 </form>
 
 {% if selected_day %}
   <div class="card filter-summary">
     <strong>Day filter:</strong> {{ selected_day_label }}
     <span class="muted">Showing trades where you opened or closed a position on that date.</span>
-    <a class="btn" href="{{ url_for('v3_trades_list', q=q, status=status, merge_open=merge_open) }}">Clear day filter</a>
+    <a class="btn" href="{{ url_for('v3_trades_list', q=q, status=status, direction=direction, outcome=outcome, year=year, sort=sort, merge_open=merge_open) }}">Clear day filter</a>
   </div>
+{% endif %}
+
+{% if filtered_summary %}
+<div class="card" style="display:flex;gap:1.5rem;flex-wrap:wrap;align-items:center;padding:0.85rem 1.1rem;">
+  <div><span class="muted">Positions:</span> <strong>{{ filtered_summary.total }}</strong> <span class="muted">({{ filtered_summary.closed }} closed · {{ filtered_summary.open }} open)</span></div>
+  <div><span class="muted">Win Rate:</span> <strong>{{ filtered_summary.win_rate }}%</strong></div>
+  <div><span class="muted">Total P&amp;L:</span> <strong class="{{ 'pos' if filtered_summary.total_pnl >= 0 else 'neg' }}">${{ '%.2f'|format(filtered_summary.total_pnl) }}</strong></div>
+  <div><span class="muted">Avg Return:</span> <strong class="{{ 'pos' if filtered_summary.avg_pct >= 0 else 'neg' }}">{{ '%.2f'|format(filtered_summary.avg_pct) }}%</strong></div>
+  <div><span class="muted">Fees:</span> <strong>${{ '%.2f'|format(filtered_summary.total_fees) }}</strong></div>
+</div>
 {% endif %}
 
 <div class="card">
 <table>
-  {% if raw_group_active %}
-  <thead>
-    <tr>
-      <th>Entry Date</th><th>Ticker</th><th>Dir</th><th>Entry</th><th>Exit</th>
-      <th>Size</th><th>Pos. Value</th><th>P&amp;L</th><th>%</th><th>R</th><th>Status</th><th></th>
-    </tr>
-  </thead>
-  <tbody>
-  <!-- {% set optimal_size = stats.execution.optimal_size %} -->
-  {% for t in trades %}
-    <!-- {% set pos_value = (t.size * t.entry_price) if t.size and t.entry_price else None %}
-    {% set size_delta = (((pos_value / optimal_size) -1) * 100) if pos_value and optimal_size else None %} -->
-    <tr id="row-{{ t.id }}">
-      <td>{{ (t.exit_date or t.entry_date)|display_date }}</td>
-      <td>{{ t.entry_date|display_date }}</td>
-      <td><strong>{{ t.ticker }}</strong></td>
-      <td><span class="badge {{ t.direction }}">{{ t.direction }}</span></td>
-      <td>{{ t.entry_price }}</td>
-      <td>{{ t.exit_price if t.exit_price is not none else '—' }}</td>
-      <td>{{ t.size }}</td>
-      <td>{% set cpv = t.get('campaign_pos_value') %}{% if cpv is not none %}${{ '%.2f' % cpv }}{% else %}—{% endif %}</td>
-      <td class="{{ 'pos' if t.pnl_abs and t.pnl_abs >= 0 else ('neg' if t.pnl_abs else '') }}">
-        {{ '$' ~ ('%.2f' % t.pnl_abs) if t.pnl_abs is not none else '—' }}
-      </td>
-      <td>{{ ('%.2f%%' % t.pnl_pct) if t.pnl_pct is not none else '—' }}</td>
-      <td>{{ ('%.2fR' % t.r_multiple) if t.r_multiple is not none else '—' }}</td>
-      <td><span class="badge {{ t.status }}">{{ t.status }}</span></td>
-      <td>
-        <a href="{{ url_for('v3_chart_view', trade_id=t.id) }}">chart</a>
-      </td>
-    </tr>
-  {% else %}
-    <tr><td colspan="15" style="text-align:center;padding:2rem;">No fills found for this grouped position.</td></tr>
-  {% endfor %}
-  </tbody>
-  {% else %}
   <thead>
     <tr>
       <th>Entry Date</th><th>Exit Date</th><th>Ticker</th><th>Dir</th><th>Entry</th><th>Exit</th>
@@ -92,12 +87,13 @@
   {% set optimal_size = stats.execution.optimal_size %}
   {% for t in trades %}
     {% set pos_value = (t.size * t.entry_price) if t.size and t.entry_price else None %}
-    {% set size_delta = (((pos_value / optimal_size) -1)* 100) if pos_value and optimal_size else None %}
+    {% set size_delta = (((pos_value / optimal_size) - 1) * 100) if pos_value and optimal_size else None %}
     <tr id="row-{{ t.id }}">
       <td>{{ t.entry_date|display_date }}</td>
       <td>{{ t.exit_date|display_date if t.exit_date else '—' }}</td>
       <td>
         <strong>{{ t.ticker }}</strong>
+        {% if t.setup %}<div class="muted" style="font-size:0.78em;">{{ t.setup }}{% if t.rating %} · {{ '★' * t.rating }}{% endif %}</div>{% endif %}
         {% if t.is_grouped %}
           <div class="muted">{{ t.group_count }} fills grouped</div>
         {% endif %}
@@ -106,30 +102,63 @@
         {% endif %}
       </td>
       <td><span class="badge {{ t.direction }}">{{ t.direction }}</span></td>
-      <td>{{ t.entry_price }}</td>
-      <td>{{ t.exit_price if t.exit_price is not none else '—' }}</td>
-      <td>{{ t.size }}</td>
-      <td>{% if pos_value is not none %}${{ '%.2f' % pos_value }}{% else %}—{% endif %}</td>
-      <td class="{{ 'pos' if t.pnl_abs and t.pnl_abs >= 0 else ('neg' if t.pnl_abs else '') }}">
+      <td>{{ '%.2f'|format(t.entry_price) }}</td>
+      <td>{{ '%.2f'|format(t.exit_price) if t.exit_price is not none else '—' }}</td>
+      <td>{{ '%.2f'|format(t.size) }}</td>
+      <td title="{% if size_delta is not none %}{{ '%+.0f%%'|format(size_delta) }} vs median size (${{ '%.0f'|format(optimal_size) }}){% endif %}">
+        {% if pos_value is not none %}${{ '%.2f' % pos_value }}{% else %}—{% endif %}
+      </td>
+      <td class="{{ 'pos' if t.pnl_abs is not none and t.pnl_abs >= 0 else ('neg' if t.pnl_abs is not none else '') }}">
         {{ '$' ~ ('%.2f' % t.pnl_abs) if t.pnl_abs is not none else '—' }}
       </td>
-      <td>{{ ('%.2f%%' % t.pnl_pct) if t.pnl_pct is not none else '—' }}</td>
+      <td class="{{ 'pos' if t.pnl_pct is not none and t.pnl_pct >= 0 else ('neg' if t.pnl_pct is not none else '') }}">
+        {{ ('%.2f%%' % t.pnl_pct) if t.pnl_pct is not none else '—' }}
+      </td>
       <td>{{ ('%.2fR' % t.r_multiple) if t.r_multiple is not none else '—' }}</td>
       <td><span class="badge {{ t.status }}">{{ t.status }}</span></td>
       <td>
         {% if t.is_grouped %}
-          <a href="{{ url_for('v3_trades_list', q=q, status=status, day=selected_day, raw=1, campaign=t.campaign_id, merge_open=merge_open) }}">trims</a>
+          <a href="{{ url_for('v3_trades_list', q=q, status=status, direction=direction, outcome=outcome, year=year, sort=sort, day=selected_day, raw=1, campaign=t.campaign_id, merge_open=merge_open) }}">trims</a>
         {% else %}
           <a href="{{ url_for('v3_chart_view', trade_id=t.id, symbol=t.ticker, entry=t.entry_date, exit=t.exit_date or '', entry_price=t.entry_price, exit_price=t.exit_price if t.exit_price is not none else '') }}">chart</a>
         {% endif %}
       </td>
     </tr>
   {% else %}
-    <tr><td colspan="15" style="text-align:center;padding:2rem;">No trades yet. Import from the IBKR importer first.</td></tr>
+    <tr><td colspan="13" style="text-align:center;padding:2rem;">No trades match the current filters. Import from IBKR or add a manual trade.</td></tr>
   {% endfor %}
   </tbody>
-  {% endif %}
 </table>
+</div>
+
+<div id="add-trade-modal" class="modal hidden">
+  <div class="modal-content card" style="max-width:560px;width:94%;">
+    <button class="modal-close" id="add-trade-close" type="button">×</button>
+    <h2 style="margin-top:0;">➕ Add Manual Trade</h2>
+    <form method="post" action="{{ url_for('v3_trade_create') }}" class="trade-form">
+      <div class="grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:0.75rem;">
+        <label>Symbol *<input type="text" name="symbol" required placeholder="e.g. NVDA" style="text-transform:uppercase;"></label>
+        <label>Direction *
+          <select name="direction">
+            <option value="long">Long</option>
+            <option value="short">Short</option>
+          </select>
+        </label>
+        <label>Entry Date/Time *<input type="datetime-local" name="entry_datetime" required></label>
+        <label>Entry Price *<input type="number" step="any" min="0.0001" name="entry_price" required></label>
+        <label>Quantity *<input type="number" step="any" min="0.0001" name="quantity" required></label>
+        <label>Commission ($)<input type="number" step="any" min="0" name="ib_commission" value="0"></label>
+        <label>Exit Date/Time <span class="muted">(blank = open)</span><input type="datetime-local" name="exit_datetime"></label>
+        <label>Exit Price <span class="muted">(blank = open)</span><input type="number" step="any" min="0.0001" name="exit_price"></label>
+        <label>Stop Loss<input type="number" step="any" name="stop_loss" placeholder="optional"></label>
+        <label>Setup<input type="text" name="setup" placeholder="e.g. Breakout, EP"></label>
+      </div>
+      <label style="margin-top:0.5rem;">Notes<textarea name="notes" rows="3" placeholder="Thesis, execution notes…"></textarea></label>
+      <div style="display:flex;justify-content:flex-end;gap:0.5rem;margin-top:0.75rem;">
+        <button class="btn primary" type="submit">Save Trade</button>
+      </div>
+    </form>
+  </div>
 </div>
 
 <style>

@@ -16,9 +16,9 @@
 <section class="card market-groups-shell">
   <div class="market-toolbar">
     <div class="timeframe-pills" id="timeframe-pills" role="tablist" aria-label="Timeframe selector">
-      <button class="pill" data-key="1d" role="tab" aria-selected="true">1D</button>
+      <button class="pill" data-key="1d" role="tab" aria-selected="false">1D</button>
       <button class="pill" data-key="1w" role="tab" aria-selected="false">1W</button>
-      <button class="pill is-active" data-key="1m" role="tab" aria-selected="false">1M</button>
+      <button class="pill is-active" data-key="1m" role="tab" aria-selected="true">1M</button>
       <button class="pill" data-key="3m" role="tab" aria-selected="false">3M</button>
       <button class="pill" data-key="6m" role="tab" aria-selected="false">6M</button>
       <button class="pill" data-key="1y" role="tab" aria-selected="false">1Y</button>
@@ -2119,7 +2119,9 @@
     });
   }
 
-  refreshButton.addEventListener('click', () => window.location.reload());
+  refreshButton.addEventListener('click', () => {
+    window.location.href = '/market-groups?refresh=1';
+  });
   renderCards();
 }) ();
 

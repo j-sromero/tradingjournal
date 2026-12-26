@@ -6,7 +6,7 @@
 <div class="card filter-summary">
   <strong>Position breakdown:</strong> {{ raw_group_label }}
   <span class="muted">Each row below is one exit (fill) from this grouped position.</span>
-  <a class="btn" href="{{ url_for('v3_trades_list', q=q, status=status, setup=setup, day=selected_day, merge_open=merge_open) }}#row-{{ raw_group_anchor }}">Back to grouped view</a>
+  <a class="btn" href="{{ url_for('v3_trades_list', q=q, status=status, direction=direction, outcome=outcome, year=year, sort=sort, day=selected_day, merge_open=merge_open) }}#row-{{ raw_group_anchor }}">Back to grouped view</a>
 </div>
 <div class="card">
 <table>
@@ -73,8 +73,8 @@
   <div style="margin-top:0.9rem; border:1px solid var(--border); border-radius:10px; overflow:hidden; background:#131722;">
     <iframe
       title="Campaign trade chart"
-      src="{{ url_for('v3_chart_view', trade_id=focus_trade.id, symbol=focus_trade.ticker or focus_trade.symbol, entry=focus_trade.entry_date, exit=focus_trade.exit_date or '', entry_price=focus_trade.entry_price, exit_price=focus_trade.exit_price if focus_trade.exit_price is not none else '', campaign_trade_ids=campaign_trade_ids) }}"
-      style="display:block;width:100%;height:920px;border:0;"
+      src="{{ url_for('v3_chart_view', embed=1, trade_id=focus_trade.id, symbol=focus_trade.ticker or focus_trade.symbol, entry=focus_trade.entry_date, exit=focus_trade.exit_date or '', entry_price=focus_trade.entry_price, exit_price=focus_trade.exit_price if focus_trade.exit_price is not none else '', campaign_trade_ids=campaign_trade_ids) }}"
+      style="display:block;width:100%;height:840px;border:0;"
       loading="lazy"
       referrerpolicy="same-origin">
     </iframe>

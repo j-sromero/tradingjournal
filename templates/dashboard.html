@@ -18,19 +18,19 @@
 <div class="stats-section strategy">
   <h2>STRATEGY</h2>
   <div class="stats-grid">
-    <div class="stat-card"><div class="label">Win Rate</div><div class="value">{{ stats.strategy.win_rate }}%</div><div class="sub">Breakeven Win Rate: {{ stats.strategy.breakeven_win_rate }}%</div></div>
-    <div class="stat-card"><div class="label">Avg Win %</div><div class="value pos">{{ stats.strategy.avg_win_pct }}%</div><div class="sub">Breakeven Avg Win: {{ stats.strategy.breakeven_avg_win }}%</div></div>
-    <div class="stat-card"><div class="label">Avg Loss %</div><div class="value neg">{{ stats.strategy.avg_loss_pct }}%</div></div>
-    <div class="stat-card"><div class="label">Expectancy</div><div class="value">{{ stats.strategy.expectancy }}</div><div class="sub">Dollars per trade</div></div>
-    <div class="stat-card"><div class="label">Avg Trade Return</div><div class="value">{{ stats.strategy.avg_trade_return }}%</div><div class="sub">Capital-weighted Return: {{ stats.execution.capital_weighted_return }}%</div></div>
+    <div class="stat-card"><div class="label">Win Rate</div><div class="value">{{ stats.strategy.win_rate }}%</div><div class="sub">Breakeven: {{ (stats.strategy.breakeven_win_rate ~ '%') if stats.strategy.breakeven_win_rate is not none else '—' }}</div></div>
+    <div class="stat-card"><div class="label">Avg Win %</div><div class="value pos">{{ stats.strategy.avg_win_pct }}%</div><div class="sub">Breakeven: {{ (stats.strategy.breakeven_avg_win ~ '%') if stats.strategy.breakeven_avg_win is not none else '—' }}</div></div>
+    <div class="stat-card"><div class="label">Avg Loss %</div><div class="value neg">{{ stats.strategy.avg_loss_pct }}%</div><div class="sub">Profit Factor: {{ stats.strategy.profit_factor if stats.strategy.profit_factor is not none else '—' }}</div></div>
+    <div class="stat-card"><div class="label">Expectancy</div><div class="value {{ 'pos' if stats.strategy.expectancy >= 0 else 'neg' }}">${{ stats.strategy.expectancy }}</div><div class="sub">Dollars per trade</div></div>
+    <div class="stat-card"><div class="label">Avg Trade Return</div><div class="value {{ 'pos' if stats.strategy.avg_trade_return >= 0 else 'neg' }}">{{ stats.strategy.avg_trade_return }}%</div><div class="sub">Capital-weighted: {{ stats.execution.capital_weighted_return }}%</div></div>
   </div>
   <div class="stats-section other">
   <div class="stats-grid">
     <div class="stat-card"><div class="label">Avg Days Held (W)</div><div class="value">{{ stats.avg_days_win }}</div><div class="sub">winning trades</div></div>
     <div class="stat-card"><div class="label">Avg Days Held (L)</div><div class="value">{{ stats.avg_days_loss }}</div><div class="sub">losing trades</div></div>
     <div class="stat-card"><div class="label">Open Risk</div><div class="value">${{ stats.open_risk }}</div><div class="sub">{{ stats.open_risk_pct }}% of capital</div></div>
-    <div class="stat-card"><div class="label">Avg R</div><div class="value">{{ stats.avg_r }}R</div></div>
-    <div class="stat-card"><div class="label">Trades closed/Total</div><div class="value">{{ stats.closed_trades }} / {{ stats.total_trades }}</div></div>
+    <div class="stat-card"><div class="label">Avg R</div><div class="value">{{ (stats.avg_r ~ 'R') if stats.has_r_values else '—' }}</div><div class="sub">{{ 'Across stop-loss trades' if stats.has_r_values else 'Set stop loss on chart' }}</div></div>
+    <div class="stat-card"><div class="label">Trades Closed / Total</div><div class="value">{{ stats.closed_trades }} / {{ stats.total_trades }}</div><div class="sub">{{ stats.open_trades }} open</div></div>
   </div>
 </div>
 </div>
@@ -120,13 +120,57 @@
   </div>
 </div>
 
+{% if open_positions %}
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.5rem;">
+    <h2 style="margin:0;">🟢 Open Positions ({{ open_positions|length }})</h2>
+    <a class="btn" href="{{ url_for('v3_trades_list', status='open') }}">View all open</a>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>Entry Date</th>
+        <th>Ticker</th>
+        <th>Dir</th>
+        <th>Entry</th>
+        <th>Size</th>
+        <th>Pos. Value</th>
+        <th>Stop Loss</th>
+        <th>Risk $</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in open_positions %}
+      {% set pv = (t.size * t.entry_price) if t.size and t.entry_price else None %}
+      {% set risk_usd = ((t.entry_price - t.stop_loss)|abs * t.size) if t.stop_loss is not none and t.entry_price and t.size else None %}
+      <tr>
+        <td>{{ t.entry_date|display_date }}</td>
+        <td>
+          <strong>{{ t.ticker }}</strong>
+          {% if t.setup %}<div class="muted" style="font-size:0.8em;">{{ t.setup }}</div>{% endif %}
+        </td>
+        <td><span class="badge {{ t.direction }}">{{ t.direction }}</span></td>
+        <td>${{ '%.2f'|format(t.entry_price) }}</td>
+        <td>{{ '%.2f'|format(t.size) }}</td>
+        <td>{% if pv is not none %}${{ '%.2f'|format(pv) }}{% else %}—{% endif %}</td>
+        <td>{% if t.stop_loss is not none %}${{ '%.2f'|format(t.stop_loss) }}{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td class="{{ 'neg' if risk_usd is not none else 'muted' }}">{% if risk_usd is not none %}${{ '%.2f'|format(risk_usd) }}{% else %}—{% endif %}</td>
+        <td><a href="{{ url_for('v3_chart_view', trade_id=t.id) }}">chart / journal</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
 <div class="card">
   <h2>📐 Position Size Calculator</h2>
   <div class="grid">
     <label>Risk %<input type="number" step="0.1" id="ps-risk" value="1"></label>
-    <label>Entry<input type="number" step="any" id="ps-entry"></label>
-    <label>Stop loss<input type="number" step="any" id="ps-stop"></label>
-    <div><button class="btn primary" id="ps-calc">Calculate</button></div>
+    <label>Entry<input type="number" step="any" id="ps-entry" placeholder="e.g. 125.50"></label>
+    <label>Stop loss<input type="number" step="any" id="ps-stop" placeholder="e.g. 121.00"></label>
+    <div style="display:flex;align-items:end;"><button class="btn primary" id="ps-calc" type="button">Calculate</button></div>
   </div>
   <div id="ps-result" class="ps-result"></div>
 </div>
@@ -134,73 +178,97 @@
 
 <div class="card">
   <h2>Daily P&amp;L Heatmap (last 90 days)</h2>
+  <p class="muted" style="margin-top:-0.35rem;font-size:0.85rem;">Click any day cell to open that day's trades.</p>
   <div id="heatmap" class="heatmap"></div>
 </div>
 
 <div class="card">
-  <h2>Equity Curve</h2>
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;margin-bottom:0.5rem;">
+    <h2 style="margin:0;">Equity Curve</h2>
+    <div style="display:flex;gap:0.4rem;">
+      <button type="button" class="btn primary" id="eq-mode-equity">Equity ($)</button>
+      <button type="button" class="btn" id="eq-mode-dd">Drawdown (%)</button>
+    </div>
+  </div>
   <canvas id="equityChart" height="100"></canvas>
 </div>
-<!-- <div class="card">
-  <h2>Recent Trades</h2>
-  <table>
-    <thead><tr><th>Date</th><th>Ticker</th><th>Dir</th><th>P&amp;L</th><th>%</th><th>R</th><th></th></tr></thead>
-    <tbody>
-    {% set optimal_size = stats.execution.optimal_size %}
-    {% for t in recent %}
-      {% set pos_value = (t.size * t.entry_price) if t.size and t.entry_price else None %}
-      {% set size_delta = ((pos_value - optimal_size) / optimal_size * 100) if pos_value and optimal_size else None %}
-      <tr>
-        <td>{{ t.entry_date|display_date }}</td>
-        <td><strong>{{ t.ticker }}</strong></td>
-        <td><span class="badge {{ t.direction }}">{{ t.direction }}</span></td>
-        <td class="{{ 'pos' if t.pnl_abs and t.pnl_abs >= 0 else ('neg' if t.pnl_abs else '') }}">
-          {{ '$' ~ ('%.2f' % t.pnl_abs) if t.pnl_abs is not none else '—' }}
-        </td>
-        <td>{{ ('%.2f%%' % t.pnl_pct) if t.pnl_pct is not none else '—' }}</td>
-        <td>{{ ('%.2fR' % t.r_multiple) if t.r_multiple is not none else '—' }}</td>
-        <td><a href="{{ url_for('v3_chart_view', trade_id=t.id) }}">chart</a></td>
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table>
-</div> -->
 
 <script>
-  new Chart(document.getElementById('equityChart'), {
+  const eqLabels = {{ equity_labels|tojson }};
+  const eqValues = {{ equity_data|tojson }};
+  const ddValues = {{ dd_series|tojson }};
+  const eqTextColor = getComputedStyle(document.documentElement).getPropertyValue('--text').trim() || '#e5e7eb';
+  const eqMutedColor = getComputedStyle(document.documentElement).getPropertyValue('--muted').trim() || '#94a3b8';
+
+  const equityChart = new Chart(document.getElementById('equityChart'), {
     type: 'line',
-    data: { labels: {{ equity_labels|tojson }}, datasets: [{
-      label: 'Equity ($)', data: {{ equity_data|tojson }},
-      borderColor: '#4ade80', backgroundColor: 'rgba(74,222,128,0.15)', fill: true, tension: 0.25,
-    }]},
-    options: { plugins: { legend: { labels: { color: getComputedStyle(document.body).color }}},
-           scales: { x: { ticks: { color: '#888' }}, y: { ticks: { color: '#888' }}}}
+    data: {
+      labels: eqLabels,
+      datasets: [{
+        label: 'Equity ($)',
+        data: eqValues,
+        borderColor: '#4ade80',
+        backgroundColor: 'rgba(74,222,128,0.15)',
+        fill: true,
+        tension: 0.25,
+      }]
+    },
+    options: {
+      plugins: { legend: { labels: { color: eqTextColor } } },
+      scales: {
+        x: { ticks: { color: eqMutedColor } },
+        y: { ticks: { color: eqMutedColor } }
+      }
+    }
+  });
+
+  const btnEq = document.getElementById('eq-mode-equity');
+  const btnDd = document.getElementById('eq-mode-dd');
+  btnEq?.addEventListener('click', () => {
+    equityChart.data.datasets[0].label = 'Equity ($)';
+    equityChart.data.datasets[0].data = eqValues;
+    equityChart.data.datasets[0].borderColor = '#4ade80';
+    equityChart.data.datasets[0].backgroundColor = 'rgba(74,222,128,0.15)';
+    equityChart.update();
+    btnEq.classList.add('primary');
+    btnDd.classList.remove('primary');
+  });
+  btnDd?.addEventListener('click', () => {
+    equityChart.data.datasets[0].label = 'Drawdown (%)';
+    equityChart.data.datasets[0].data = ddValues;
+    equityChart.data.datasets[0].borderColor = '#f87171';
+    equityChart.data.datasets[0].backgroundColor = 'rgba(248,113,113,0.18)';
+    equityChart.update();
+    btnDd.classList.add('primary');
+    btnEq.classList.remove('primary');
   });
 
   const daily = {{ daily|tojson }};
   const heatmap = document.getElementById('heatmap');
   const today = new Date();
-  // Helper to find a matching key in daily for a given date (YYYY-MM-DD)
+  function formatLocalDate(dt) {
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, '0');
+    const d = String(dt.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
   function findDailyKey(dateStr) {
-    // Try exact match first
     if (daily[dateStr] !== undefined) return dateStr;
-    // Try to find a key like YYYYMMDD or YYYYMMDDHH...
     const compact = dateStr.replace(/-/g, '');
-    // Try YYYYMMDD
     if (daily[compact] !== undefined) return compact;
-    // Try keys that start with YYYYMMDD
     for (const k in daily) {
       if (k.startsWith(compact)) return k;
     }
     return null;
   }
   for (let i = 89; i >= 0; i--) {
-    const d = new Date(today); d.setDate(today.getDate() - i);
-    const key = d.toISOString().slice(0,10);
+    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+    const key = formatLocalDate(d);
     const matchKey = findDailyKey(key);
     const pnl = matchKey ? daily[matchKey] : undefined;
-    const cell = document.createElement('div');
+    const cell = document.createElement('a');
     cell.className = 'cell';
+    cell.href = `/v3/trades?day=${encodeURIComponent(key)}`;
     cell.title = key + (pnl !== undefined ? ` — $${pnl.toFixed(2)}` : ' — no trades');
     if (pnl === undefined) cell.style.background = 'var(--cell-empty)';
     else if (pnl > 0) cell.style.background = `rgba(74,222,128,${Math.min(1, 0.25 + Math.abs(pnl)/500)})`;
@@ -210,14 +278,34 @@
   }
 
   // Position size calculator
-  document.getElementById('ps-calc').onclick = async () => {
+  async function runPositionSizeCalc() {
     const risk = document.getElementById('ps-risk').value;
     const entry = document.getElementById('ps-entry').value;
     const stop = document.getElementById('ps-stop').value;
-    const r = await fetch(`/api/position-size?risk_pct=${risk}&entry=${entry}&stop=${stop}`).then(r => r.json());
     const el = document.getElementById('ps-result');
-    if (r.error) el.innerHTML = `<span class="neg">${r.error}</span>`;
-    else el.innerHTML = `<strong>Size: ${r.size}</strong> &nbsp;|&nbsp; Risking <strong>$${r.risk_amount}</strong> of $${r.capital}`;
-  };
+    if (!entry || !stop) {
+      el.innerHTML = '<span class="muted">Enter both entry and stop loss prices.</span>';
+      return;
+    }
+    const r = await fetch(`/api/position-size?risk_pct=${encodeURIComponent(risk)}&entry=${encodeURIComponent(entry)}&stop=${encodeURIComponent(stop)}`).then(res => res.json());
+    if (r.error) {
+      el.innerHTML = `<span class="neg">${r.error}</span>`;
+    } else {
+      el.innerHTML =
+        `<strong>${r.shares_floor} shares</strong> (${r.size}) <span class="badge ${r.direction}">${r.direction}</span>` +
+        ` &nbsp;|&nbsp; Position: <strong>$${r.position_value}</strong> (${r.position_pct}% of $${r.capital})` +
+        ` &nbsp;|&nbsp; Risk: <strong>$${r.risk_amount}</strong>` +
+        ` &nbsp;|&nbsp; Targets: <strong>1R</strong> $${r.targets['1R']} · <strong>2R</strong> $${r.targets['2R']} · <strong>3R</strong> $${r.targets['3R']}`;
+    }
+  }
+  document.getElementById('ps-calc').onclick = runPositionSizeCalc;
+  ['ps-risk', 'ps-entry', 'ps-stop'].forEach(id => {
+    document.getElementById(id)?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runPositionSizeCalc();
+      }
+    });
+  });
 </script>
 {% endblock %}

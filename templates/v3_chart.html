@@ -28,53 +28,168 @@
   </button>
 </div>
 
-{% if trade_meta %}
+{% if trade_meta and not embed_mode %}
 <div class="card" style="margin-bottom:1rem;">
-  <h3 style="margin-top:0; margin-bottom:0.8rem;">Trade Details</h3>
-  <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:0.7rem 1rem;">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.8rem;">
+    <h3 style="margin:0;">Trade Details</h3>
+    {% if trade_meta.trade_id is not none %}
+    <form method="post" action="{{ url_for('v3_trade_delete', trade_id=trade_meta.trade_id) }}" onsubmit="return confirm('Delete trade #{{ trade_meta.trade_id }} ({{ trade_meta.symbol }})? This cannot be undone.');">
+      <button type="submit" class="btn" style="color:var(--red);border-color:var(--red);">🗑 Delete Trade</button>
+    </form>
+    {% endif %}
+  </div>
+  <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:0.7rem 1rem;">
     <div><strong>Trade ID:</strong> {{ trade_meta.trade_id if trade_meta.trade_id is not none else '—' }}</div>
     <div><strong>Symbol:</strong> {{ trade_meta.symbol or '—' }}</div>
-    <div><strong>Direction:</strong> {{ trade_meta.direction or '—' }}</div>
-    <div><strong>Size:</strong> {{ '%.4f'|format(trade_meta.size) if trade_meta.size is not none else '—' }}</div>
+    <div><strong>Direction:</strong> <span class="badge {{ trade_meta.direction }}">{{ trade_meta.direction or '—' }}</span></div>
+    <div><strong>Size:</strong> {{ '%.2f'|format(trade_meta.size) if trade_meta.size is not none else '—' }}</div>
     <div><strong>Entry:</strong> {{ trade_meta.entry_datetime or '—' }}</div>
     <div><strong>Exit:</strong> {{ trade_meta.exit_datetime or '—' }}</div>
-    <div><strong>Entry Price:</strong> {{ '%.4f'|format(trade_meta.entry_price) if trade_meta.entry_price is not none else '—' }}</div>
-    <div><strong>Exit Price:</strong> {{ '%.4f'|format(trade_meta.exit_price) if trade_meta.exit_price is not none else '—' }}</div>
-    <div><strong>Fees:</strong> {{ '$%.4f'|format(trade_meta.fees) if trade_meta.fees is not none else '—' }}</div>
-    <div><strong>P&amp;L:</strong> {{ '$%.4f'|format(trade_meta.pnl_abs) if trade_meta.pnl_abs is not none else '—' }}</div>
-    <div><strong>Return %:</strong> {{ '%.4f%%'|format(trade_meta.pnl_pct) if trade_meta.pnl_pct is not none else '—' }}</div>
-    <div><strong>R-Multiple:</strong> {{ '%.4fR'|format(trade_meta.r_multiple) if trade_meta.r_multiple is not none else '—' }}</div>
+    <div><strong>Entry Price:</strong> {{ '$%.2f'|format(trade_meta.entry_price) if trade_meta.entry_price is not none else '—' }}</div>
+    <div><strong>Exit Price:</strong> {{ '$%.2f'|format(trade_meta.exit_price) if trade_meta.exit_price is not none else '—' }}</div>
+    <div><strong>Fees:</strong> {{ '$%.2f'|format(trade_meta.fees) if trade_meta.fees is not none else '—' }}</div>
+    <div><strong>P&amp;L:</strong> <span class="{{ 'pos' if trade_meta.pnl_abs is not none and trade_meta.pnl_abs >= 0 else ('neg' if trade_meta.pnl_abs is not none else '') }}">{{ '$%.2f'|format(trade_meta.pnl_abs) if trade_meta.pnl_abs is not none else '—' }}</span></div>
+    <div><strong>Return %:</strong> <span class="{{ 'pos' if trade_meta.pnl_pct is not none and trade_meta.pnl_pct >= 0 else ('neg' if trade_meta.pnl_pct is not none else '') }}">{{ '%.2f%%'|format(trade_meta.pnl_pct) if trade_meta.pnl_pct is not none else '—' }}</span></div>
+    <div><strong>R-Multiple:</strong> <span id="trade-r-multiple">{{ '%.2fR'|format(trade_meta.r_multiple) if trade_meta.r_multiple is not none else '—' }}</span></div>
     <div><strong>Setup:</strong> {{ trade_meta.setup or '—' }}</div>
+    <div><strong>Stop / Target:</strong> {{ ('$%.2f'|format(trade_meta.stop_loss)) if trade_meta.stop_loss is not none else '—' }} / {{ ('$%.2f'|format(trade_meta.take_profit)) if trade_meta.take_profit is not none else '—' }}</div>
   </div>
 </div>
 {% endif %}
 
 <div class="card" style="padding:0; overflow:hidden; position:relative;">
+  <div style="display:flex;gap:1rem;flex-wrap:wrap;align-items:center;padding:0.45rem 0.9rem;background:#131722;border-bottom:1px solid #1e222d;font-size:0.78rem;color:#d1d4dc;">
+    <span class="legend-daily"><span style="color:#4FC3F7;font-weight:700;">—</span> EMA 10</span>
+    <span class="legend-daily"><span style="color:#FF9800;font-weight:700;">—</span> EMA 21</span>
+    <span class="legend-daily"><span style="color:#F44336;font-weight:700;">—</span> SMA 50</span>
+    <span class="legend-daily"><span style="color:#FFFFFF;font-weight:700;">—</span> SMA 200</span>
+    <span class="legend-intraday" style="display:none;"><span style="color:#ffffff;font-weight:700;">—</span> Session VWAP</span>
+    <span class="legend-intraday" style="display:none;"><span style="color:#22d3ee;font-weight:700;">—</span> EMA 6</span>
+    <span class="legend-intraday" style="display:none;"><span style="color:#f59e0b;font-weight:700;">—</span> EMA 20</span>
+    <span style="margin-left:auto;opacity:0.75;">
+      <span style="color:#22c55e;">--- Entry</span>
+      {% if trade_meta and trade_meta.exit_price is not none %} &nbsp;<span style="color:#ef4444;">--- Exit</span>{% endif %}
+      {% if trade_meta and trade_meta.stop_loss is not none %} &nbsp;<span style="color:#f59e0b;">--- Stop</span>{% endif %}
+      {% if trade_meta and trade_meta.take_profit is not none %} &nbsp;<span style="color:#60a5fa;">--- Target</span>{% endif %}
+    </span>
+  </div>
   <div id="lw_chart" style="height:720px; width:100%;"></div>
   <div id="chart_error" style="display:none; position:absolute; top:0; left:0; width:100%; height:100%; background:rgba(20,22,34,0.96); color:#f87171; z-index:10; align-items:center; justify-content:center; flex-direction:column; font-size:1.2rem; text-align:center;">
     <div id="chart_error_msg"></div>
     <button id="chart_error_btn" style="margin-top:1.5rem; padding:.5rem 1.5rem; border-radius:6px; background:#2563eb; color:#fff; border:none; font-size:1rem; cursor:pointer; display:none;"></button>
   </div>
 </div>
+
+{% if trade_meta and trade_meta.trade_id is not none and not embed_mode %}
+<div class="card" style="margin-top:1rem;">
+  <h3 style="margin-top:0; margin-bottom:0.8rem;">📝 Trade Journal &amp; Review</h3>
+  <form method="post" action="{{ url_for('v3_trade_journal_save', trade_id=trade_meta.trade_id) }}" class="journal-form">
+    <div class="grid" style="grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:0.75rem;">
+      <label>Setup
+        <input type="text" name="setup" value="{{ trade_meta.setup or '' }}" placeholder="e.g. Breakout, EP, Pullback">
+      </label>
+      <label>Emotion
+        <input type="text" name="emotion" value="{{ trade_meta.emotion or '' }}" placeholder="e.g. Calm, FOMO, Patient">
+      </label>
+      <label>Market / Theme
+        <input type="text" name="market" value="{{ trade_meta.market or '' }}" placeholder="e.g. US Tech, Semis">
+      </label>
+      <label>Stop Loss ($)
+        <input type="number" step="any" name="stop_loss" value="{{ trade_meta.stop_loss if trade_meta.stop_loss is not none else '' }}" placeholder="Computes R &amp; Open Risk">
+      </label>
+      <label>Take Profit ($)
+        <input type="number" step="any" name="take_profit" value="{{ trade_meta.take_profit if trade_meta.take_profit is not none else '' }}" placeholder="Optional target">
+      </label>
+      <label>Followed Plan?
+        <select name="followed_plan">
+          <option value="" {% if trade_meta.followed_plan is none %}selected{% endif %}>— Not recorded</option>
+          <option value="1" {% if trade_meta.followed_plan == 1 %}selected{% endif %}>Yes ✅</option>
+          <option value="0" {% if trade_meta.followed_plan == 0 %}selected{% endif %}>No ❌</option>
+        </select>
+      </label>
+      <label>Tags <span class="muted">(comma-separated)</span>
+        <input type="text" name="tags" value="{{ trade_meta.tags or '' }}" placeholder="e.g. A+, earnings, leader">
+      </label>
+      <div>
+        <div style="font-size:0.85rem;color:var(--muted);margin-bottom:0.3rem;">Execution Rating</div>
+        <div style="display:flex;gap:0.25rem;align-items:center;font-size:1.4rem;">
+          {% for i in range(1, 6) %}
+          <label style="cursor:pointer;margin:0;display:inline-flex;align-items:center;">
+            <input type="radio" name="rating" value="{{ i }}" {% if trade_meta.rating == i %}checked{% endif %} style="display:none;">
+            <span style="user-select:none;">★</span>
+          </label>
+          {% endfor %}
+        </div>
+      </div>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(280px, 1fr));gap:1rem;margin-top:0.85rem;">
+      <label style="margin:0;">Notes <span class="muted">(Markdown supported)</span>
+        <textarea id="journal-notes-input" name="notes" rows="6" placeholder="What did you see? Entry trigger, management, lessons learned…">{{ trade_meta.notes or '' }}</textarea>
+      </label>
+      <div>
+        <div style="font-size:0.85rem;color:var(--muted);margin-bottom:0.3rem;">Live Markdown Preview</div>
+        <div id="journal-notes-preview" style="min-height:135px;padding:0.75rem;border:1px solid var(--border);border-radius:8px;background:var(--panel2);font-size:0.92rem;overflow-wrap:anywhere;"></div>
+      </div>
+    </div>
+
+    <div style="display:flex;justify-content:flex-end;margin-top:0.9rem;">
+      <button type="submit" class="btn primary">Save Journal</button>
+    </div>
+  </form>
+</div>
+{% endif %}
 {% endblock %}
 
 {% block scripts %}
 <script>
 document.addEventListener("DOMContentLoaded", function () {
-  // Prev/Next trade navigation
+  // Prev/Next trade navigation (button + ArrowLeft/ArrowRight shortcuts)
   const prevId = {{ prev_id|tojson|default('null') }};
   const nextId = {{ next_id|tojson|default('null') }};
+  const embedSuffix = {{ ('&embed=1' if embed_mode else '') | tojson }};
   const prevBtn = document.getElementById("prev_trade_btn");
   const nextBtn = document.getElementById("next_trade_btn");
   if (prevBtn && prevId) {
     prevBtn.addEventListener("click", function () {
-      window.location.href = `/v3/chart?trade_id=${prevId}`;
+      window.location.href = `/v3/chart?trade_id=${prevId}${embedSuffix}`;
     });
   }
   if (nextBtn && nextId) {
     nextBtn.addEventListener("click", function () {
-      window.location.href = `/v3/chart?trade_id=${nextId}`;
+      window.location.href = `/v3/chart?trade_id=${nextId}${embedSuffix}`;
     });
+  }
+  document.addEventListener("keydown", function (e) {
+    const tag = (e.target?.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "ArrowLeft" && prevId) {
+      e.preventDefault();
+      window.location.href = `/v3/chart?trade_id=${prevId}${embedSuffix}`;
+    } else if (e.key === "ArrowRight" && nextId) {
+      e.preventDefault();
+      window.location.href = `/v3/chart?trade_id=${nextId}${embedSuffix}`;
+    }
+  });
+
+  // Live Markdown preview for journal notes
+  const notesInput = document.getElementById("journal-notes-input");
+  const notesPreview = document.getElementById("journal-notes-preview");
+  if (notesInput && notesPreview) {
+    const renderPreview = () => {
+      const raw = notesInput.value || "";
+      if (!raw.trim()) {
+        notesPreview.innerHTML = '<span class="muted">Preview will appear here…</span>';
+        return;
+      }
+      if (window.marked && typeof window.marked.parse === "function") {
+        notesPreview.innerHTML = window.marked.parse(raw);
+      } else {
+        notesPreview.textContent = raw;
+      }
+    };
+    notesInput.addEventListener("input", renderPreview);
+    renderPreview();
   }
 });
 </script>
@@ -357,6 +472,31 @@ document.addEventListener("DOMContentLoaded", function () {
     wickUpColor: "#26a69a", wickDownColor: "#ef5350",
   });
 
+  // Trade price level overlays (Entry, Exit, Stop Loss, Take Profit)
+  const PRICE_LEVELS = [
+    { price: {{ (trade_meta.entry_price if trade_meta else none) | tojson }}, color: "#22c55e", title: "ENTRY" },
+    { price: {{ (trade_meta.exit_price if trade_meta else none) | tojson }}, color: "#ef4444", title: "EXIT" },
+    { price: {{ (trade_meta.stop_loss if trade_meta else none) | tojson }}, color: "#f59e0b", title: "STOP" },
+    { price: {{ (trade_meta.take_profit if trade_meta else none) | tojson }}, color: "#60a5fa", title: "TARGET" },
+  ];
+  let priceLinesAttached = false;
+  function attachPriceLinesOnce() {
+    if (priceLinesAttached) return;
+    priceLinesAttached = true;
+    PRICE_LEVELS.forEach(lvl => {
+      if (typeof lvl.price === "number" && Number.isFinite(lvl.price) && lvl.price > 0) {
+        candleSeries.createPriceLine({
+          price: lvl.price,
+          color: lvl.color,
+          lineWidth: 1,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: lvl.title,
+        });
+      }
+    });
+  }
+
   const volumeSeries = chart.addHistogramSeries({
     priceFormat: { type: "volume" },
     priceScaleId: "vol",
@@ -490,6 +630,7 @@ document.addEventListener("DOMContentLoaded", function () {
         }
         candleSeries.setData(data.candles);
         candleSeries.setMarkers(buildTradeMarkers(data.candles, interval));
+        attachPriceLinesOnce();
         volumeSeries.setData(data.volume);
         const isDaily = interval === "1d";
         priceSeries.setData(isDaily ? [] : (data.price || []));

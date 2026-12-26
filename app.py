@@ -1,12 +1,14 @@
 """
-Trading Journal v2 — full-featured local Flask app.
+Trading Journal v3 — full-featured local Flask app.
 Run: python app.py  ->  http://localhost:5000
 """
 import os
 import io
 import csv
 import json
+import re
 import time
+import threading
 import tempfile
 import zipfile
 import sqlite3
@@ -45,11 +47,18 @@ SETTINGS_DEFAULTS = {
     "v3_ibkr_query_id": "",
 }
 
+_OHLCV_CACHE = {}
+_COMPANY_INFO_CACHE = {}
+_CACHE_LOCK = threading.Lock()
+_OHLCV_INTRADAY_TTL = 180
+_OHLCV_DAILY_TTL = 900
+_COMPANY_INFO_TTL = 3600
+
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OBSIDIAN_NOTES_DIR, exist_ok=True)
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = "change-me-locally"
+app.config["SECRET_KEY"] = os.environ.get("TRADING_JOURNAL_SECRET_KEY", "change-me-locally")
 app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
 
 
@@ -154,26 +163,48 @@ def close_db(_):
         db.close()
 
 def init_db():
+    v3_init_db(V3_DB_PATH)
     db = sqlite3.connect(V3_DB_PATH)
-    db.executescript("""
-    CREATE TABLE IF NOT EXISTS settings (
-        key TEXT PRIMARY KEY,
-        value TEXT
-    );
-    CREATE TABLE IF NOT EXISTS interest_entries (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        entry_date TEXT NOT NULL UNIQUE,
-        gross_interest REAL NOT NULL,
-        withholding REAL NOT NULL,
-        net_interest REAL NOT NULL,
-        imported_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    """)
-    # default settings
-    for k, v in SETTINGS_DEFAULTS.items():
-        db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
-    db.commit()
-    db.close()
+    try:
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        );
+        CREATE TABLE IF NOT EXISTS interest_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entry_date TEXT NOT NULL UNIQUE,
+            gross_interest REAL NOT NULL,
+            withholding REAL NOT NULL,
+            net_interest REAL NOT NULL,
+            imported_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS v3_flex_credentials (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token TEXT NOT NULL,
+            query_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS trade_journal (
+            trade_id INTEGER PRIMARY KEY,
+            setup TEXT NOT NULL DEFAULT '',
+            emotion TEXT NOT NULL DEFAULT '',
+            market TEXT NOT NULL DEFAULT '',
+            stop_loss REAL,
+            take_profit REAL,
+            followed_plan INTEGER,
+            rating INTEGER,
+            tags TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (trade_id) REFERENCES trades(id) ON DELETE CASCADE
+        );
+        """)
+        for k, v in SETTINGS_DEFAULTS.items():
+            db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
+        db.commit()
+    finally:
+        db.close()
 
 def get_setting(key, default=None):
     row = get_db().execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -192,6 +223,118 @@ def set_setting(key, value):
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value))
     )
     get_db().commit()
+
+
+def _ensure_auxiliary_tables(db):
+    """Ensure trade_journal and v3_flex_credentials tables exist on existing DBs."""
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS v3_flex_credentials (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token TEXT NOT NULL,
+        query_id TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS trade_journal (
+        trade_id INTEGER PRIMARY KEY,
+        setup TEXT NOT NULL DEFAULT '',
+        emotion TEXT NOT NULL DEFAULT '',
+        market TEXT NOT NULL DEFAULT '',
+        stop_loss REAL,
+        take_profit REAL,
+        followed_plan INTEGER,
+        rating INTEGER,
+        tags TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (trade_id) REFERENCES trades(id) ON DELETE CASCADE
+    );
+    """)
+
+
+def _get_flex_credentials():
+    db = get_db()
+    _ensure_auxiliary_tables(db)
+    cred_row = db.execute(
+        "SELECT token, query_id FROM v3_flex_credentials ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    token_saved = ((cred_row["token"] if cred_row else "") or "").strip() or (get_setting("v3_ibkr_token", "") or "").strip()
+    query_id_saved = ((cred_row["query_id"] if cred_row else "") or "").strip() or (get_setting("v3_ibkr_query_id", "") or "").strip()
+    token = token_saved or (get_setting("ibkr_token", "") or "").strip()
+    query_id = query_id_saved or (get_setting("ibkr_query_id", "") or "").strip()
+    return token, query_id
+
+
+def _save_flex_credentials(token: str, query_id: str):
+    db = get_db()
+    _ensure_auxiliary_tables(db)
+    set_setting("v3_ibkr_token", token)
+    set_setting("v3_ibkr_query_id", query_id)
+    if token and query_id:
+        db.execute(
+            "INSERT INTO v3_flex_credentials (token, query_id) VALUES (?, ?)",
+            (token, query_id),
+        )
+        db.commit()
+
+
+def _export_obsidian_note(trade_dict):
+    """Write a YAML-frontmatter Markdown note to obsidian_notes/ for the given trade."""
+    if get_setting("obsidian_export_enabled", "0") != "1":
+        return None
+    os.makedirs(OBSIDIAN_NOTES_DIR, exist_ok=True)
+    symbol = re.sub(r"[^A-Za-z0-9._-]", "_", str(trade_dict.get("ticker") or trade_dict.get("symbol") or "TRADE").upper())
+    entry_iso = str(trade_dict.get("entry_date") or "")[:10] or date.today().isoformat()
+    trade_id = trade_dict.get("id") or trade_dict.get("trade_id") or "0"
+    filename = f"{entry_iso}_{symbol}_{trade_id}.md"
+    filepath = os.path.join(OBSIDIAN_NOTES_DIR, filename)
+
+    tags_raw = [t.strip() for t in str(trade_dict.get("tags") or "").split(",") if t.strip()]
+    tags_yaml = ", ".join(tags_raw)
+    pnl_abs = trade_dict.get("pnl_abs")
+    pnl_pct = trade_dict.get("pnl_pct")
+    r_mult = trade_dict.get("r_multiple")
+    followed = trade_dict.get("followed_plan")
+    followed_str = "true" if followed == 1 else ("false" if followed == 0 else "null")
+
+    lines = [
+        "---",
+        f"trade_id: {trade_id}",
+        f"ticker: {symbol}",
+        f"direction: {trade_dict.get('direction') or 'long'}",
+        f"status: {trade_dict.get('status') or 'open'}",
+        f"entry_date: {trade_dict.get('entry_date') or ''}",
+        f"exit_date: {trade_dict.get('exit_date') or ''}",
+        f"entry_price: {trade_dict.get('entry_price')}",
+        f"exit_price: {trade_dict.get('exit_price') if trade_dict.get('exit_price') is not None else ''}",
+        f"size: {trade_dict.get('size')}",
+        f"stop_loss: {trade_dict.get('stop_loss') if trade_dict.get('stop_loss') is not None else ''}",
+        f"take_profit: {trade_dict.get('take_profit') if trade_dict.get('take_profit') is not None else ''}",
+        f"pnl: {round(pnl_abs, 2) if pnl_abs is not None else ''}",
+        f"pnl_pct: {round(pnl_pct, 2) if pnl_pct is not None else ''}",
+        f"r_multiple: {round(r_mult, 2) if r_mult is not None else ''}",
+        f"setup: \"{str(trade_dict.get('setup') or '').replace(chr(34), chr(39))}\"",
+        f"emotion: \"{str(trade_dict.get('emotion') or '').replace(chr(34), chr(39))}\"",
+        f"market: \"{str(trade_dict.get('market') or '').replace(chr(34), chr(39))}\"",
+        f"followed_plan: {followed_str}",
+        f"rating: {trade_dict.get('rating') if trade_dict.get('rating') is not None else ''}",
+        f"tags: [{tags_yaml}]",
+        "---",
+        "",
+        f"# {symbol} ({(trade_dict.get('direction') or 'long').upper()}) — {entry_iso}",
+        "",
+        f"- **Entry:** {trade_dict.get('entry_date') or '—'} @ {trade_dict.get('entry_price')}",
+        f"- **Exit:** {trade_dict.get('exit_date') or '—'} @ {trade_dict.get('exit_price') if trade_dict.get('exit_price') is not None else '—'}",
+        f"- **Size:** {trade_dict.get('size')} | **Fees:** ${trade_dict.get('fees') or 0:.2f}",
+        f"- **P&L:** {f'${pnl_abs:.2f}' if pnl_abs is not None else '—'} ({f'{pnl_pct:.2f}%' if pnl_pct is not None else '—'}) | **R:** {f'{r_mult:.2f}R' if r_mult is not None else '—'}",
+        "",
+        "## Notes",
+        "",
+        str(trade_dict.get("notes") or "").strip() or "_No notes recorded._",
+        "",
+    ]
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return filepath
     
     
 #-----------IBKR--------------
@@ -207,66 +350,63 @@ from v3_import_ibkr_trades import (
 
 # ---------- Domain ----------
 def calc_pnl(t):
-    # For v3 schema, infer status, direction, fees, stop_loss
     status = t.get("status")
     if status is None:
-        # If exit_price is present, treat as closed; else open
         status = "closed" if t.get("exit_price") is not None else "open"
     if status != "closed" or t.get("exit_price") is None:
         return (None, None, None)
-    # Infer direction: assume long if not present
-    direction = 1
-    if "direction" in t:
-        direction = 1 if t["direction"] == "long" else -1
-    # v3: use quantity as size
+    direction = -1 if str(t.get("direction") or "long").strip().lower() == "short" else 1
     size = t.get("size")
     if size is None:
         size = t.get("quantity", 0)
-    # v3: use ib_commission as fees
+    size = float(size or 0)
+    entry_price = float(t.get("entry_price") or 0)
+    exit_price = float(t["exit_price"])
     fees = t.get("fees")
     if fees is None:
         fees = t.get("ib_commission", 0)
-    gross = (t["exit_price"] - t["entry_price"]) * size * direction
-    pnl_abs = gross - (fees or 0)
-    cost = t["entry_price"] * size
+    fees = float(fees or 0)
+    gross = (exit_price - entry_price) * size * direction
+    pnl_abs = gross - fees
+    cost = abs(entry_price * size)
     pnl_pct = (pnl_abs / cost * 100) if cost else None
     r_multiple = None
     stop_loss = t.get("stop_loss")
     if stop_loss is not None:
-        risk_per_unit = abs(t["entry_price"] - stop_loss)
-        risk_total = risk_per_unit * size
+        risk_per_unit = abs(entry_price - float(stop_loss))
+        risk_total = risk_per_unit * abs(size)
         if risk_total > 0:
             r_multiple = pnl_abs / risk_total
     return (pnl_abs, pnl_pct, r_multiple)
 
+
 def trade_to_dict(row):
     d = dict(row)
-    # Patch for v3: add missing fields for compatibility
-    if "status" not in d:
-        d["status"] = "closed" if d.get("exit_price") is not None else "open"
-    if "direction" not in d:
-        d["direction"] = "long"  # default to long if unknown
-    if "size" not in d:
-        d["size"] = d.get("quantity", 0)
-    if "fees" not in d:
-        d["fees"] = d.get("ib_commission", 0)
-    if "stop_loss" not in d:
-        d["stop_loss"] = None
-    if "take_profit" not in d:
-        d["take_profit"] = None
-    if "entry_date" not in d:
+    d["status"] = "closed" if d.get("exit_price") is not None else "open"
+    d["direction"] = str(d.get("direction") or "long").strip().lower()
+    if "size" not in d or d["size"] is None:
+        d["size"] = float(d.get("quantity") or 0)
+    if "fees" not in d or d["fees"] is None:
+        d["fees"] = float(d.get("ib_commission") or 0)
+    d.setdefault("stop_loss", None)
+    d.setdefault("take_profit", None)
+    d["setup"] = (d.get("setup") or "").strip()
+    d["emotion"] = (d.get("emotion") or "").strip()
+    d["market"] = (d.get("market") or "").strip()
+    d["tags"] = (d.get("tags") or "").strip()
+    d["notes"] = d.get("notes") or ""
+    d.setdefault("rating", None)
+    d.setdefault("followed_plan", None)
+    if "entry_date" not in d or not d["entry_date"]:
         d["entry_date"] = compact_dt_to_iso(d.get("entry_datetime"))
     if "exit_date" not in d:
         d["exit_date"] = compact_dt_to_iso(d.get("exit_datetime"))
-    if "ticker" not in d:
+    if "ticker" not in d or not d["ticker"]:
         d["ticker"] = d.get("symbol")
-    if "followed_plan" not in d:
-        d["followed_plan"] = None
     pnl_abs, pnl_pct, r_mult = calc_pnl(d)
     d["pnl_abs"] = pnl_abs
     d["pnl_pct"] = pnl_pct
     d["r_multiple"] = r_mult
-    # Parse post_trade_checklist JSON if present
     ptc = d.get("post_trade_checklist")
     if ptc:
         try:
@@ -474,8 +614,15 @@ def aggregate_trade_campaign(campaign):
         if (campaign_status == "closed" and any(trade.get("exit_date") for trade in grouped_trades))
         else None
     )
-    aggregated["stop_loss"] = first.get("stop_loss") if all(trade.get("stop_loss") == first.get("stop_loss") for trade in grouped_trades) else None
-    aggregated["take_profit"] = first.get("take_profit") if all(trade.get("take_profit") == first.get("take_profit") for trade in grouped_trades) else None
+    aggregated["stop_loss"] = next((t.get("stop_loss") for t in grouped_trades if t.get("stop_loss") is not None), None)
+    aggregated["take_profit"] = next((t.get("take_profit") for t in grouped_trades if t.get("take_profit") is not None), None)
+    aggregated["setup"] = next((t.get("setup") for t in grouped_trades if t.get("setup")), "")
+    aggregated["emotion"] = next((t.get("emotion") for t in grouped_trades if t.get("emotion")), "")
+    aggregated["market"] = next((t.get("market") for t in grouped_trades if t.get("market")), "")
+    aggregated["followed_plan"] = next((t.get("followed_plan") for t in grouped_trades if t.get("followed_plan") is not None), None)
+    aggregated["rating"] = next((t.get("rating") for t in grouped_trades if t.get("rating") is not None), None)
+    aggregated["tags"] = next((t.get("tags") for t in grouped_trades if t.get("tags")), "")
+    aggregated["notes"] = next((t.get("notes") for t in grouped_trades if t.get("notes")), "")
     aggregated["group_count"] = len(grouped_trades)
     aggregated["is_grouped"] = len(grouped_trades) > 1
     aggregated["group_ids"] = [trade["id"] for trade in grouped_trades]
@@ -493,7 +640,20 @@ def allowed_file(filename):
     return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXT
 
 def all_trades_dicts():
-    rows = get_db().execute("SELECT * FROM trades ORDER BY entry_datetime ASC").fetchall()
+    db = get_db()
+    _ensure_auxiliary_tables(db)
+    rows = db.execute(
+        """
+        SELECT
+            t.id, t.symbol, t.entry_datetime, t.exit_datetime,
+            t.entry_price, t.exit_price, t.quantity, t.ib_commission, t.direction,
+            j.setup, j.emotion, j.market, j.stop_loss, j.take_profit,
+            j.followed_plan, j.rating, j.tags, j.notes
+        FROM trades t
+        LEFT JOIN trade_journal j ON j.trade_id = t.id
+        ORDER BY t.entry_datetime ASC, t.id ASC
+        """
+    ).fetchall()
     return [trade_to_dict(r) for r in rows]
 
 def normalize_iso_day(value):
@@ -676,14 +836,9 @@ def dashboard():
     win_rate = (len(wins) / len(closed) * 100) if closed else 0
     avg_win = (sum(t["pnl_abs"] for t in wins) / len(wins)) if wins else 0
     avg_loss = (sum(t["pnl_abs"] for t in losses) / len(losses)) if losses else 0
-    expectancy = (total_pnl / len(closed)) if closed else 0
+    expectancy = (total_pnl_from_trades / len(closed)) if closed else 0
     r_values = [t["r_multiple"] for t in closed if t["r_multiple"] is not None]
-    avg_r = (sum(r_values) / len(r_values)) if r_values else 0
-
-    # Edge Score: normalized expectancy (per unit risk)
-    edge_score = 0
-    if avg_loss:
-        edge_score = expectancy / abs(avg_loss) * 100
+    avg_r_multiple = (sum(r_values) / len(r_values)) if r_values else 0
 
     # Breakeven R Gain: how many R you need to win per winner to break even
     breakeven_r_gain = None
@@ -755,7 +910,6 @@ def dashboard():
     running_peak = capital
     all_event_days = sorted(set(trade_by_day.keys()) | set(interest_by_day.keys()))
     for d in all_event_days:
-        # Interest first (if any), then trade P&L on the same day.
         if interest_by_day.get(d):
             running_peak += interest_by_day[d]
             if running_peak > peak_value:
@@ -787,8 +941,10 @@ def dashboard():
     month_losses = [t for t in month_trades if t["pnl_abs"] < 0]
     month_avg_win = (sum(t["pnl_abs"] for t in month_wins) / len(month_wins)) if month_wins else 0
     month_avg_loss = (sum(t["pnl_abs"] for t in month_losses) / len(month_losses)) if month_losses else 0
-    month_avg_win_pct = (sum(t.get("pnl_pct", 0) for t in month_wins if t.get("pnl_pct") is not None) / len(month_wins)) if month_wins else 0
-    month_avg_loss_pct = (sum(t.get("pnl_pct", 0) for t in month_losses if t.get("pnl_pct") is not None) / len(month_losses)) if month_losses else 0
+    month_win_pcts = [t["pnl_pct"] for t in month_wins if t.get("pnl_pct") is not None]
+    month_loss_pcts = [t["pnl_pct"] for t in month_losses if t.get("pnl_pct") is not None]
+    month_avg_win_pct = (sum(month_win_pcts) / len(month_win_pcts)) if month_win_pcts else 0
+    month_avg_loss_pct = (sum(month_loss_pcts) / len(month_loss_pcts)) if month_loss_pcts else 0
     month_win_rate = round(len(month_wins) / len(month_trades) * 100, 1) if month_trades else 0
     month_gross_wins = sum(t["pnl_abs"] for t in month_wins)
     month_gross_losses = abs(sum(t["pnl_abs"] for t in month_losses))
@@ -797,55 +953,65 @@ def dashboard():
     month_trade_pnl = sum(t["pnl_abs"] for t in month_trades)
     month_pnl = month_trade_pnl + cash_interest_this_month
     month_progress = min(100, (month_pnl / monthly_goal * 100)) if monthly_goal else 0
-    s = streaks(closed_raw)
+    s = streaks(closed_positions)
 
-    # Calculate current average R per winning trade
     # Calculate current average R per winning trade, assuming 3% risk if no stop loss
     win_r_values = []
     for t in wins:
         if t["r_multiple"] is not None:
             win_r_values.append(t["r_multiple"])
-        else:
-            # Estimate R using 3% of entry price as risk
-            if t.get("entry_price") and t.get("exit_price"):
-                risk = t["entry_price"] * 0.03
-                direction = 1 if t["direction"] == "long" else -1
-                pnl = (t["exit_price"] - t["entry_price"]) * t["size"] * direction - (t["fees"] or 0)
-                r = pnl / (risk * t["size"]) if risk and t["size"] else 0
-                win_r_values.append(r)
+        elif t.get("entry_price") and t.get("exit_price") and t.get("size"):
+            risk = t["entry_price"] * 0.03
+            direction = -1 if t["direction"] == "short" else 1
+            pnl = (t["exit_price"] - t["entry_price"]) * t["size"] * direction - (t["fees"] or 0)
+            r = pnl / (risk * t["size"]) if risk and t["size"] else 0
+            win_r_values.append(r)
     current_r = sum(win_r_values) / len(win_r_values) if win_r_values else 0
 
-
     # --- Avg win/loss size ---
-    avg_win_size = np.mean([t["size"] * t["entry_price"] for t in wins]) if wins else 0
-    avg_loss_size = np.mean([t["size"] * t["entry_price"] for t in losses]) if losses else 0
+    avg_win_size = float(np.mean([abs(t["size"] * t["entry_price"]) for t in wins])) if wins else 0.0
+    avg_loss_size = float(np.mean([abs(t["size"] * t["entry_price"]) for t in losses])) if losses else 0.0
 
-    # --- Capital-weighted return, avg trade return, covariance(size, return), correlation ---
-    position_values = [t["size"] * t["entry_price"] for t in closed if t["size"] and t["entry_price"]]
-    pnls = [t["pnl_abs"] for t in closed if t["size"] and t["entry_price"]]
-    # Capital-weighted return
-    total_position = sum(position_values)
-    capital_weighted_return = sum(pnls) / total_position if total_position else 0
-    # Avg trade return (now matches capital-weighted return)
-    avg_trade_return = capital_weighted_return
-    # Covariance(size, return)
+    # --- Capital-weighted return, unweighted avg trade return, covariance(size, return), correlation ---
+    sized_closed = [t for t in closed if t.get("size") and t.get("entry_price") and t.get("exit_price") is not None]
+    position_values = [abs(t["size"] * t["entry_price"]) for t in sized_closed]
+    pnls = [t["pnl_abs"] for t in sized_closed]
     returns = []
-    for t in closed:
-        if t["direction"] == "long" and t["entry_price"]:
-            returns.append((t["exit_price"] - t["entry_price"]) / t["entry_price"] if t["exit_price"] is not None else 0)
-        elif t["direction"] == "short" and t["entry_price"]:
-            returns.append((t["entry_price"] - t["exit_price"]) / t["entry_price"] if t["exit_price"] is not None else 0)
+    for t in sized_closed:
+        if t["direction"] == "short":
+            returns.append((t["entry_price"] - t["exit_price"]) / t["entry_price"])
         else:
-            returns.append(0)
-    avg_w = np.mean(position_values) if position_values else 0
-    avg_r = np.mean(returns) if returns else 0
-    covariance = np.mean([(w - avg_w) * (r - avg_r) for w, r in zip(position_values, returns)]) if position_values and returns else 0
-    sizing_corr = float(np.corrcoef(position_values, returns)[0,1]) if len(position_values) > 1 and len(returns) > 1 else 0
+            returns.append((t["exit_price"] - t["entry_price"]) / t["entry_price"])
+
+    total_position = sum(position_values)
+    capital_weighted_return = (sum(pnls) / total_position) if total_position else 0.0
+    avg_trade_return = float(np.mean(returns)) if returns else 0.0
+
+    avg_w = float(np.mean(position_values)) if position_values else 0.0
+    avg_ret = float(np.mean(returns)) if returns else 0.0
+    covariance = (
+        float(np.mean([(w - avg_w) * (r - avg_ret) for w, r in zip(position_values, returns)]))
+        if position_values and returns
+        else 0.0
+    )
+    if len(position_values) > 1 and np.std(position_values) > 0 and np.std(returns) > 0:
+        corr_val = float(np.corrcoef(position_values, returns)[0, 1])
+        sizing_corr = corr_val if np.isfinite(corr_val) else 0.0
+    else:
+        sizing_corr = 0.0
 
     # Median position value (optimal size proxy)
-    values = [t["size"] * t["entry_price"] for t in closed_positions if t.get("size") and t.get("entry_price")]
-    suggested_sizing_rule = float(np.median(values)) if values else 0
-    
+    suggested_sizing_rule = float(np.median(position_values)) if position_values else 0.0
+
+    # Compute drawdown series for optional chart overlay
+    dd_series = []
+    running_dd_peak = -float("inf")
+    for eq in equity_data:
+        if eq > running_dd_peak:
+            running_dd_peak = eq
+        dd_pct = -round(((running_dd_peak - eq) / running_dd_peak * 100), 2) if running_dd_peak > 0 else 0.0
+        dd_series.append(dd_pct)
+
     stats = {
         "strategy": {
             "win_rate": round(win_rate, 1),
@@ -853,14 +1019,14 @@ def dashboard():
             "avg_loss_pct": round(avg_loss_pct, 2),
             "expectancy": round(expectancy, 2),
             "profit_factor": profit_factor,
-            "avg_trade_return": round(avg_trade_return * 100, 3),
+            "avg_trade_return": round(avg_trade_return * 100, 2),
             "breakeven_win_rate": round(breakeven_win_rate, 1) if breakeven_win_rate is not None else None,
             "breakeven_avg_win": round(breakeven_avg_win, 2) if breakeven_avg_win is not None else None,
         },
         "execution": {
             "avg_win_size": round(avg_win_size, 2),
             "avg_loss_size": round(avg_loss_size, 2),
-            "capital_weighted_return": round(capital_weighted_return * 100, 3),
+            "capital_weighted_return": round(capital_weighted_return * 100, 2),
             "covariance": round(covariance, 3),
             "sizing_corr": round(sizing_corr, 3),
             "optimal_size": round(suggested_sizing_rule, 2),
@@ -885,7 +1051,8 @@ def dashboard():
         "total_trades": len(all_campaigns),
         "breakeven_r_gain": round(breakeven_r_gain, 2) if breakeven_r_gain is not None else None,
         "current_r": round(current_r, 2),
-        "avg_r": round(avg_r, 2),
+        "avg_r": round(avg_r_multiple, 2),
+        "has_r_values": bool(r_values),
         "month_pnl": round(month_pnl, 2),
         "month_trade_pnl": round(month_trade_pnl, 2),
         "month_cash_interest": round(cash_interest_this_month, 2),
@@ -909,21 +1076,30 @@ def dashboard():
             "profit_factor": month_profit_factor,
         },
     }
-    # --- END new dashboard structure ---
 
     all_closed_and_open = [aggregate_trade_campaign(c) for c in all_campaigns]
-    recent = sorted(all_closed_and_open, key=lambda t: t["entry_date"], reverse=True)[:5]
+    recent = sorted(all_closed_and_open, key=lambda t: t["entry_date"] or "", reverse=True)[:5]
+    open_positions_sorted = sorted(open_positions, key=lambda t: t["entry_date"] or "", reverse=True)
     alerts = risk_alerts(all_closed_and_open)
 
-    return render_template("dashboard.html",
-        stats=stats, equity_labels=equity_labels, equity_data=equity_data,
-        daily=dict(daily), recent=recent, alerts=alerts)
+    return render_template(
+        "dashboard.html",
+        stats=stats,
+        equity_labels=equity_labels,
+        equity_data=equity_data,
+        dd_series=dd_series,
+        daily=dict(daily),
+        recent=recent,
+        open_positions=open_positions_sorted,
+        alerts=alerts,
+    )
 
 # ---------- Market Groups ----------
 @app.route('/market-groups')
 def market_groups():
+    force_refresh = (request.args.get("refresh") or "").strip().lower() in {"1", "true", "yes"}
     try:
-        groups_data = fetch_finviz_groups_data()
+        groups_data = fetch_finviz_groups_data(force_refresh=force_refresh)
     except Exception as e:
         flash(f'Failed to load Finviz market groups: {e}', 'warning')
         groups_data = []
@@ -1003,60 +1179,70 @@ def trades_list():
 @app.route("/v3/trades")
 def v3_trades_list():
     v3_init_db(V3_DB_PATH)
+    db = get_db()
+    _ensure_auxiliary_tables(db)
 
     q = request.args.get("q", "").strip()
-    status = request.args.get("status", "")
+    status = request.args.get("status", "").strip().lower()
+    direction_filter = request.args.get("direction", "").strip().lower()
+    outcome_filter = request.args.get("outcome", "").strip().lower()
+    sort_by = request.args.get("sort", "date_desc").strip().lower()
     selected_day = normalize_iso_day(request.args.get("day", "").strip())
     merge_open = (request.args.get("merge_open", "") or "").strip().lower() in {"1", "true", "yes", "on"}
     year = request.args.get("year", "").strip()
 
-    conn = sqlite3.connect(V3_DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        sql = "SELECT id, symbol, entry_datetime, exit_datetime, entry_price, exit_price, quantity, ib_commission, direction FROM trades WHERE 1=1"
-        params = []
+    sql = """
+        SELECT
+            t.id, t.symbol, t.entry_datetime, t.exit_datetime,
+            t.entry_price, t.exit_price, t.quantity, t.ib_commission, t.direction,
+            j.setup, j.emotion, j.market, j.stop_loss, j.take_profit,
+            j.followed_plan, j.rating, j.tags, j.notes
+        FROM trades t
+        LEFT JOIN trade_journal j ON j.trade_id = t.id
+        WHERE 1=1
+    """
+    params = []
 
-        if q:
-            sql += " AND symbol LIKE ?"
-            params.append(f"%{q.upper()}%")
+    if q:
+        sql += " AND (t.symbol LIKE ? OR COALESCE(j.setup, '') LIKE ? OR COALESCE(j.tags, '') LIKE ?)"
+        like_q = f"%{q.upper()}%"
+        params.extend([like_q, f"%{q}%", f"%{q}%"])
 
-        if status == "open":
-            sql += " AND exit_datetime IS NULL"
-        elif status == "closed":
-            sql += " AND exit_datetime IS NOT NULL"
+    if status == "open":
+        sql += " AND t.exit_datetime IS NULL"
+    elif status == "closed":
+        sql += " AND t.exit_datetime IS NOT NULL"
 
-        if selected_day:
-            day_compact = selected_day.replace("-", "")
-            sql += " AND (substr(entry_datetime, 1, 8) = ? OR substr(COALESCE(exit_datetime,''), 1, 8) = ?)"
-            params.extend([day_compact, day_compact])
+    if direction_filter in {"long", "short"}:
+        sql += " AND LOWER(COALESCE(t.direction, 'long')) = ?"
+        params.append(direction_filter)
 
-        if year and year.isdigit() and len(year) == 4:
-            sql += " AND (substr(entry_datetime, 1, 4) = ? OR substr(COALESCE(exit_datetime,''), 1, 4) = ?)"
-            params.extend([year, year])
+    if selected_day:
+        day_compact = selected_day.replace("-", "")
+        sql += " AND (substr(t.entry_datetime, 1, 8) = ? OR substr(COALESCE(t.exit_datetime,''), 1, 8) = ?)"
+        params.extend([day_compact, day_compact])
 
-        sql += " ORDER BY entry_datetime DESC, id DESC"
-        rows = conn.execute(sql, params).fetchall()
-    finally:
-        conn.close()
+    if year and year.isdigit() and len(year) == 4:
+        sql += " AND (substr(t.entry_datetime, 1, 4) = ? OR substr(COALESCE(t.exit_datetime,''), 1, 4) = ?)"
+        params.extend([year, year])
 
-    def _to_iso(dt_text):
-        text = (dt_text or "").strip()
-        if len(text) >= 12 and text[:12].isdigit():
-            return f"{text[0:4]}-{text[4:6]}-{text[6:8]} {text[8:10]}:{text[10:12]}"
-        return text or None
+    sql += " ORDER BY t.entry_datetime DESC, t.id DESC"
+    rows = db.execute(sql, params).fetchall()
 
     def _merge_open_trades(rows_data):
         merged = {}
         order = []
 
         for row in rows_data:
+            direction = str(row.get("direction") or "long").strip().lower()
             if row["exit_datetime"] is not None:
                 merged_key = (int(row["id"]),)
             else:
-                merged_key = (row["symbol"], "open")
+                merged_key = (row["symbol"], direction, "open")
 
             if merged_key not in merged:
                 merged[merged_key] = dict(row)
+                merged[merged_key]["direction"] = direction
                 merged[merged_key]["_source_ids"] = [int(row["id"])]
                 merged[merged_key]["_entry_notional"] = float(row["entry_price"] or 0) * float(row["quantity"] or 0)
                 order.append(merged_key)
@@ -1085,68 +1271,37 @@ def v3_trades_list():
         return [merged[key] for key in order]
 
     def _to_trade_row(r):
-        entry_iso = _to_iso(r["entry_datetime"])
-        exit_iso = _to_iso(r["exit_datetime"])
-        size = float(r["quantity"] or 0)
-        entry_price = float(r["entry_price"] or 0)
-        exit_price = None if r["exit_price"] is None else float(r["exit_price"] or 0)
-        fees = float(r["ib_commission"] or 0)
-
-        pnl_abs = None
-        pnl_pct = None
-        if exit_price is not None:
-            direction_sign = -1 if (r.get("direction") or "long") == "short" else 1
-            pnl_abs = (exit_price - entry_price) * size * direction_sign - fees
-            cost = entry_price * size
-            pnl_pct = (pnl_abs / cost * 100) if cost else None
-
+        d = trade_to_dict(r)
         source_ids = r.get("_source_ids") if isinstance(r, dict) else None
         if not source_ids:
             source_ids = [int(r["id"])]
+        d["id"] = int(r["id"])
+        d["entry_price"] = round(float(d["entry_price"] or 0), 2)
+        d["exit_price"] = None if d["exit_price"] is None else round(float(d["exit_price"]), 2)
+        d["size"] = round(float(d["size"] or 0), 2)
+        d["pnl_abs"] = None if d["pnl_abs"] is None else round(float(d["pnl_abs"]), 2)
+        d["pnl_pct"] = None if d["pnl_pct"] is None else round(float(d["pnl_pct"]), 2)
+        d["r_multiple"] = None if d["r_multiple"] is None else round(float(d["r_multiple"]), 2)
+        d["source_ids"] = [int(x) for x in source_ids]
+        return d
 
-        return {
-            "id": int(r["id"]),
-            "symbol": r["symbol"],
-            "entry_datetime": r["entry_datetime"],
-            "direction": r.get("direction") or "long",
-            "entry_date": entry_iso,
-            "exit_date": exit_iso,
-            "entry_price": round(entry_price, 2),
-            "exit_price": None if exit_price is None else round(exit_price, 2),
-            "size": round(size, 2),
-            "setup": "v3 import",
-            "status": "closed" if exit_iso else "open",
-            "pnl_abs": None if pnl_abs is None else round(pnl_abs, 2),
-            "pnl_pct": None if pnl_pct is None else round(pnl_pct, 2),
-            "r_multiple": None,
-            "fees": fees,
-            "source_ids": [int(x) for x in source_ids],
-        }
-
-
-    # Always get all years from all trades for dropdown
-    conn2 = sqlite3.connect(V3_DB_PATH)
-    conn2.row_factory = sqlite3.Row
     all_years_set = set()
-    try:
-        all_rows = conn2.execute("SELECT entry_datetime, exit_datetime FROM trades").fetchall()
-        for r in all_rows:
-            for dt in [r["entry_datetime"], r["exit_datetime"]]:
-                if dt and len(dt) >= 4 and str(dt)[:4].isdigit():
-                    all_years_set.add(str(dt)[:4])
-    finally:
-        conn2.close()
+    all_rows = db.execute("SELECT entry_datetime, exit_datetime, entry_price, quantity, exit_price FROM trades").fetchall()
+    closed_pos_values = []
+    for r in all_rows:
+        for dt in (r["entry_datetime"], r["exit_datetime"]):
+            if dt and len(str(dt)) >= 4 and str(dt)[:4].isdigit():
+                all_years_set.add(str(dt)[:4])
+        if r["exit_price"] is not None and r["entry_price"] and r["quantity"]:
+            closed_pos_values.append(abs(float(r["entry_price"]) * float(r["quantity"])))
     all_years = sorted(all_years_set, reverse=True)
+    optimal_size = round(float(np.median(closed_pos_values)), 2) if closed_pos_values else 0.0
 
     rows_unmerged = [dict(r) for r in rows]
     source_trade_map = {int(r["id"]): _to_trade_row(r) for r in rows_unmerged}
-    rows = _merge_open_trades(rows_unmerged) if merge_open else rows_unmerged
+    rows_processed = _merge_open_trades(rows_unmerged) if merge_open else rows_unmerged
 
-    # Build campaigns using shared lifecycle grouping logic (supports trims + re-adds).
-    trade_rows = [_to_trade_row(r) for r in rows]
-    for t in trade_rows:
-        t["ticker"] = t.get("symbol")
-
+    trade_rows = [_to_trade_row(r) for r in rows_processed]
     campaigns = build_trade_campaigns(trade_rows)
     campaign_map = {campaign["campaign_id"]: campaign for campaign in campaigns}
 
@@ -1155,6 +1310,39 @@ def v3_trades_list():
         aggregated = aggregate_trade_campaign(campaign)
         aggregated["ticker"] = aggregated.get("ticker") or aggregated.get("symbol")
         trades.append(aggregated)
+
+    if outcome_filter == "win":
+        trades = [t for t in trades if t.get("pnl_abs") is not None and t["pnl_abs"] > 0]
+    elif outcome_filter == "loss":
+        trades = [t for t in trades if t.get("pnl_abs") is not None and t["pnl_abs"] < 0]
+
+    # Sort grouped trades
+    sort_keys = {
+        "date_desc": (lambda t: (t.get("entry_date") or "", t.get("id") or 0), True),
+        "date_asc": (lambda t: (t.get("entry_date") or "", t.get("id") or 0), False),
+        "pnl_desc": (lambda t: (t.get("pnl_abs") is not None, t.get("pnl_abs") or 0.0), True),
+        "pnl_asc": (lambda t: (t.get("pnl_abs") is None, t.get("pnl_abs") or 0.0), False),
+        "pct_desc": (lambda t: (t.get("pnl_pct") is not None, t.get("pnl_pct") or 0.0), True),
+        "pct_asc": (lambda t: (t.get("pnl_pct") is None, t.get("pnl_pct") or 0.0), False),
+        "value_desc": (lambda t: abs(float(t.get("size") or 0) * float(t.get("entry_price") or 0)), True),
+        "ticker_asc": (lambda t: (t.get("ticker") or "", t.get("entry_date") or ""), False),
+    }
+    key_fn, rev = sort_keys.get(sort_by, sort_keys["date_desc"])
+    trades.sort(key=key_fn, reverse=rev)
+
+    # Filtered summary metrics
+    closed_in_view = [t for t in trades if t.get("status") == "closed" and t.get("pnl_abs") is not None]
+    wins_in_view = [t for t in closed_in_view if t["pnl_abs"] > 0]
+    pcts_in_view = [t["pnl_pct"] for t in closed_in_view if t.get("pnl_pct") is not None]
+    filtered_summary = {
+        "total": len(trades),
+        "closed": len(closed_in_view),
+        "open": len(trades) - len(closed_in_view),
+        "win_rate": round(len(wins_in_view) / len(closed_in_view) * 100, 1) if closed_in_view else 0.0,
+        "total_pnl": round(sum(t["pnl_abs"] for t in closed_in_view), 2),
+        "total_fees": round(sum(float(t.get("fees") or 0) for t in trades), 2),
+        "avg_pct": round(sum(pcts_in_view) / len(pcts_in_view), 2) if pcts_in_view else 0.0,
+    }
 
     # Support raw (fills) view for grouped trades
     show_individual = request.args.get("raw") == "1"
@@ -1196,10 +1384,7 @@ def v3_trades_list():
                 ),
             )
 
-        trades = []
-        for t in selected_members:
-            t = dict(t)
-            trades.append(t)
+        trades = [dict(t) for t in selected_members]
         raw_group_label = f"{selected_members[0].get('ticker', selected_members[0].get('symbol', ''))} · {selected_members[0]['entry_date']}"
         raw_group_anchor = selected_members[0]["id"]
 
@@ -1210,13 +1395,17 @@ def v3_trades_list():
             focus_trade = trades[-1]
 
     selected_day_label = format_display_date(selected_day) if selected_day else None
-    stats = {"execution": {"optimal_size": 0}}
+    stats = {"execution": {"optimal_size": optimal_size}}
     if raw_group_active:
         return render_template(
             "v3_fills.html",
             trades=trades,
             q=q,
             status=status,
+            direction=direction_filter,
+            outcome=outcome_filter,
+            sort=sort_by,
+            year=year,
             selected_day=selected_day,
             raw_group_label=raw_group_label,
             raw_group_anchor=raw_group_anchor,
@@ -1229,8 +1418,9 @@ def v3_trades_list():
             trades=trades,
             q=q,
             status=status,
-            setup="",
-            setups=[],
+            direction=direction_filter,
+            outcome=outcome_filter,
+            sort=sort_by,
             selected_day=selected_day,
             selected_day_label=selected_day_label,
             show_individual=show_individual,
@@ -1240,10 +1430,204 @@ def v3_trades_list():
             selected_campaign=selected_campaign,
             merge_open=merge_open,
             stats=stats,
+            filtered_summary=filtered_summary,
             v3_mode=True,
             year=year,
             all_years=all_years,
         )
+
+
+def _form_dt_to_compact(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    if len(text) >= 12 and text[:12].isdigit():
+        return text[:12]
+    for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(text[:len(fmt) + 2], fmt)
+            return dt.strftime("%Y%m%d%H%M")
+        except ValueError:
+            continue
+    return ""
+
+
+def _parse_optional_float(value):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    return float(text)
+
+
+@app.route("/v3/trades/new", methods=["POST"])
+def v3_trade_create():
+    v3_init_db(V3_DB_PATH)
+    db = get_db()
+    _ensure_auxiliary_tables(db)
+
+    symbol = (request.form.get("symbol") or "").strip().upper()
+    direction = (request.form.get("direction") or "long").strip().lower()
+    if direction not in {"long", "short"}:
+        direction = "long"
+
+    entry_dt = _form_dt_to_compact(request.form.get("entry_datetime", ""))
+    exit_dt_raw = (request.form.get("exit_datetime") or "").strip()
+    exit_dt = _form_dt_to_compact(exit_dt_raw) if exit_dt_raw else None
+
+    try:
+        entry_price = float(request.form.get("entry_price") or "")
+        quantity = float(request.form.get("quantity") or "")
+        exit_price = _parse_optional_float(request.form.get("exit_price"))
+        commission = abs(float(request.form.get("ib_commission") or 0))
+        stop_loss = _parse_optional_float(request.form.get("stop_loss"))
+        take_profit = _parse_optional_float(request.form.get("take_profit"))
+    except ValueError:
+        flash("Invalid numeric value for price, quantity, or commission.", "danger")
+        return redirect(url_for("v3_trades_list"))
+
+    if not symbol or not entry_dt or entry_price <= 0 or quantity <= 0:
+        flash("Symbol, entry date/time, positive entry price, and positive quantity are required.", "danger")
+        return redirect(url_for("v3_trades_list"))
+
+    if (exit_dt is None) != (exit_price is None):
+        flash("Provide both exit date/time and exit price for a closed trade, or leave both blank for an open trade.", "danger")
+        return redirect(url_for("v3_trades_list"))
+
+    try:
+        cur = db.execute(
+            """
+            INSERT INTO trades
+            (symbol, entry_datetime, exit_datetime, entry_price, exit_price, quantity, ib_commission, direction)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (symbol, entry_dt, exit_dt, entry_price, exit_price, quantity, commission, direction),
+        )
+        trade_id = cur.lastrowid
+        setup = (request.form.get("setup") or "").strip()
+        notes = (request.form.get("notes") or "").strip()
+        if any(v is not None and v != "" for v in (setup, notes, stop_loss, take_profit)):
+            db.execute(
+                """
+                INSERT INTO trade_journal (trade_id, setup, stop_loss, take_profit, notes)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (trade_id, setup, stop_loss, take_profit, notes),
+            )
+        db.commit()
+        if get_setting("obsidian_export_enabled", "0") == "1":
+            row = db.execute(
+                """
+                SELECT t.*, j.setup, j.emotion, j.market, j.stop_loss, j.take_profit,
+                       j.followed_plan, j.rating, j.tags, j.notes
+                FROM trades t LEFT JOIN trade_journal j ON j.trade_id = t.id
+                WHERE t.id = ?
+                """,
+                (trade_id,),
+            ).fetchone()
+            if row:
+                _export_obsidian_note(trade_to_dict(row))
+        flash(f"✅ Added {symbol} ({direction}) trade #{trade_id}.", "success")
+    except sqlite3.IntegrityError:
+        flash("A trade with the same symbol, entry time, and exit time already exists.", "warning")
+
+    return redirect(url_for("v3_trades_list"))
+
+
+@app.route("/v3/trades/<int:trade_id>/delete", methods=["POST"])
+def v3_trade_delete(trade_id: int):
+    db = get_db()
+    _ensure_auxiliary_tables(db)
+    row = db.execute("SELECT id, symbol FROM trades WHERE id = ?", (trade_id,)).fetchone()
+    if not row:
+        flash("Trade not found.", "warning")
+        return redirect(url_for("v3_trades_list"))
+    db.execute("DELETE FROM trade_journal WHERE trade_id = ?", (trade_id,))
+    db.execute("DELETE FROM trades WHERE id = ?", (trade_id,))
+    db.commit()
+    flash(f"Deleted {row['symbol']} trade #{trade_id}.", "success")
+    return redirect(url_for("v3_trades_list"))
+
+
+@app.route("/v3/trades/<int:trade_id>/journal", methods=["POST"])
+def v3_trade_journal_save(trade_id: int):
+    db = get_db()
+    _ensure_auxiliary_tables(db)
+    trade_row = db.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+    if not trade_row:
+        if request.is_json:
+            return jsonify({"ok": False, "error": "Trade not found"}), 404
+        flash("Trade not found.", "danger")
+        return redirect(url_for("v3_trades_list"))
+
+    payload = request.get_json(silent=True) if request.is_json else request.form
+    setup = (payload.get("setup") or "").strip()
+    emotion = (payload.get("emotion") or "").strip()
+    market = (payload.get("market") or "").strip()
+    tags = (payload.get("tags") or "").strip()
+    notes = (payload.get("notes") or "")
+
+    try:
+        stop_loss = _parse_optional_float(payload.get("stop_loss"))
+        take_profit = _parse_optional_float(payload.get("take_profit"))
+    except ValueError:
+        if request.is_json:
+            return jsonify({"ok": False, "error": "Invalid stop loss or take profit value"}), 400
+        flash("Invalid stop loss or take profit value.", "danger")
+        return redirect(url_for("v3_chart_view", trade_id=trade_id))
+
+    followed_raw = str(payload.get("followed_plan") or "").strip().lower()
+    if followed_raw in {"1", "true", "yes", "on"}:
+        followed_plan = 1
+    elif followed_raw in {"0", "false", "no"}:
+        followed_plan = 0
+    else:
+        followed_plan = None
+
+    rating_raw = str(payload.get("rating") or payload.get("trade_rating") or "").strip()
+    rating = int(rating_raw) if rating_raw.isdigit() and 1 <= int(rating_raw) <= 5 else None
+
+    db.execute(
+        """
+        INSERT INTO trade_journal
+            (trade_id, setup, emotion, market, stop_loss, take_profit, followed_plan, rating, tags, notes, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(trade_id) DO UPDATE SET
+            setup = excluded.setup,
+            emotion = excluded.emotion,
+            market = excluded.market,
+            stop_loss = excluded.stop_loss,
+            take_profit = excluded.take_profit,
+            followed_plan = excluded.followed_plan,
+            rating = excluded.rating,
+            tags = excluded.tags,
+            notes = excluded.notes,
+            updated_at = datetime('now')
+        """,
+        (trade_id, setup, emotion, market, stop_loss, take_profit, followed_plan, rating, tags, notes),
+    )
+    db.commit()
+
+    updated_row = db.execute(
+        """
+        SELECT t.*, j.setup, j.emotion, j.market, j.stop_loss, j.take_profit,
+               j.followed_plan, j.rating, j.tags, j.notes
+        FROM trades t LEFT JOIN trade_journal j ON j.trade_id = t.id
+        WHERE t.id = ?
+        """,
+        (trade_id,),
+    ).fetchone()
+    trade_dict = trade_to_dict(updated_row)
+    note_path = _export_obsidian_note(trade_dict)
+
+    if request.is_json:
+        return jsonify({
+            "ok": True,
+            "r_multiple": round(trade_dict["r_multiple"], 4) if trade_dict["r_multiple"] is not None else None,
+            "obsidian_note": os.path.basename(note_path) if note_path else None,
+        })
+
+    flash("Trade journal saved ✅" + (" (exported to Obsidian)" if note_path else ""), "success")
+    return redirect(url_for("v3_chart_view", trade_id=trade_id))
 
 
 @app.route("/v3/chart")
@@ -1261,51 +1645,7 @@ def v3_chart_view():
     pnl_pct_qs = (request.args.get("pnl_pct", "") or "").strip()
     r_multiple_qs = (request.args.get("r_multiple", "") or "").strip()
     setup_qs = (request.args.get("setup", "") or "").strip()
-    et_tz = ZoneInfo("America/New_York")
-
-    # --- Prev/Next trade navigation logic (by entry_datetime, same symbol) ---
-    prev_id = None
-    next_id = None
-    current_row = None
-    conn = sqlite3.connect(V3_DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        # Try to find current trade by id
-        if trade_id_raw.isdigit():
-            current_row = conn.execute(
-                "SELECT id, symbol, entry_datetime FROM trades WHERE id=?",
-                (int(trade_id_raw),)
-            ).fetchone()
-        # If not found, try by symbol and entry_datetime
-        if not current_row:
-            entry_key = _normalize_v3_dt(entry)
-            current_row = conn.execute(
-                "SELECT id, symbol, entry_datetime FROM trades WHERE UPPER(symbol)=? AND entry_datetime=?",
-                (symbol, entry_key)
-            ).fetchone()
-        if current_row:
-            # Previous trade (earlier entry_datetime, any symbol)
-            prev = conn.execute(
-                "SELECT id FROM trades WHERE entry_datetime < ? ORDER BY entry_datetime DESC LIMIT 1",
-                (current_row["entry_datetime"],)
-            ).fetchone()
-            if prev:
-                prev_id = prev["id"]
-            # Next trade (later entry_datetime, any symbol)
-            nxt = conn.execute(
-                "SELECT id FROM trades WHERE entry_datetime > ? ORDER BY entry_datetime ASC LIMIT 1",
-                (current_row["entry_datetime"],)
-            ).fetchone()
-            if nxt:
-                next_id = nxt["id"]
-    finally:
-        conn.close()
-    trade_id_raw = (request.args.get("trade_id", "") or "").strip()
-    symbol = (request.args.get("symbol", "") or "").strip().upper() or "AAPL"
-    entry = (request.args.get("entry", "") or "").strip()
-    exit_dt = (request.args.get("exit", "") or "").strip()
-    entry_price = (request.args.get("entry_price", "") or "").strip()
-    exit_price = (request.args.get("exit_price", "") or "").strip()
+    embed_mode = (request.args.get("embed", "") or "").strip().lower() in {"1", "true", "yes"}
     et_tz = ZoneInfo("America/New_York")
 
     def _normalize_v3_dt(value):
@@ -1314,7 +1654,7 @@ def v3_chart_view():
             return ""
         if len(text) >= 12 and text[:12].isdigit():
             return text[:12]
-        if len(text) == 16 and text[4] == "-" and text[7] == "-":
+        if len(text) >= 16 and text[4] == "-" and text[7] == "-":
             return text[0:4] + text[5:7] + text[8:10] + text[11:13] + text[14:16]
         return ""
 
@@ -1332,8 +1672,8 @@ def v3_chart_view():
             if len(text) >= 12 and text[:12].isdigit():
                 dt = datetime.strptime(text[:12], "%Y%m%d%H%M").replace(tzinfo=et_tz)
                 return int(dt.timestamp())
-            if len(text) == 16 and text[4] == "-" and text[7] == "-":
-                dt = datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=et_tz)
+            if len(text) >= 16 and text[4] == "-" and text[7] == "-":
+                dt = datetime.strptime(text[:16].replace("T", " "), "%Y-%m-%d %H:%M").replace(tzinfo=et_tz)
                 return int(dt.timestamp())
         except Exception:
             return None
@@ -1348,60 +1688,87 @@ def v3_chart_view():
         except Exception:
             return text
 
-    def _load_v3_trade_row():
-        if not os.path.exists(V3_DB_PATH):
-            return None
+    db = get_db()
+    _ensure_auxiliary_tables(db)
 
-        conn = sqlite3.connect(V3_DB_PATH)
-        conn.row_factory = sqlite3.Row
-        try:
-            if trade_id_raw.isdigit():
-                row = conn.execute(
-                    "SELECT id, symbol, entry_datetime, exit_datetime, entry_price, exit_price, quantity, ib_commission, direction FROM trades WHERE id=?",
-                    (int(trade_id_raw),),
+    def _load_v3_trade_row():
+        base_select = """
+            SELECT
+                t.id, t.symbol, t.entry_datetime, t.exit_datetime,
+                t.entry_price, t.exit_price, t.quantity, t.ib_commission, t.direction,
+                j.setup, j.emotion, j.market, j.stop_loss, j.take_profit,
+                j.followed_plan, j.rating, j.tags, j.notes
+            FROM trades t
+            LEFT JOIN trade_journal j ON j.trade_id = t.id
+        """
+        if trade_id_raw.isdigit():
+            row = db.execute(f"{base_select} WHERE t.id = ?", (int(trade_id_raw),)).fetchone()
+            if row:
+                return row
+
+        entry_key = _normalize_v3_dt(entry)
+        exit_key = _normalize_v3_dt(exit_dt)
+        if entry_key:
+            if exit_key:
+                row = db.execute(
+                    f"""
+                    {base_select}
+                    WHERE UPPER(t.symbol) = ?
+                      AND t.entry_datetime = ?
+                      AND COALESCE(t.exit_datetime, '') = ?
+                    ORDER BY t.id DESC
+                    LIMIT 1
+                    """,
+                    (symbol, entry_key, exit_key),
                 ).fetchone()
                 if row:
                     return row
 
-            entry_key = _normalize_v3_dt(entry)
-            exit_key = _normalize_v3_dt(exit_dt)
-            if entry_key:
-                if exit_key:
-                    row = conn.execute(
-                        """
-                                                SELECT id, symbol, entry_datetime, exit_datetime, entry_price, exit_price, quantity, ib_commission, direction
-                        FROM trades
-                        WHERE UPPER(symbol)=?
-                          AND entry_datetime=?
-                          AND COALESCE(exit_datetime, '')=?
-                        ORDER BY id DESC
-                        LIMIT 1
-                        """,
-                        (symbol, entry_key, exit_key),
-                    ).fetchone()
-                    if row:
-                        return row
-
-                return conn.execute(
-                    """
-                                        SELECT id, symbol, entry_datetime, exit_datetime, entry_price, exit_price, quantity, ib_commission, direction
-                    FROM trades
-                    WHERE UPPER(symbol)=?
-                      AND entry_datetime=?
-                    ORDER BY id DESC
-                    LIMIT 1
-                    """,
-                    (symbol, entry_key),
-                ).fetchone()
-        finally:
-            conn.close()
-
+            return db.execute(
+                f"""
+                {base_select}
+                WHERE UPPER(t.symbol) = ?
+                  AND t.entry_datetime = ?
+                ORDER BY t.id DESC
+                LIMIT 1
+                """,
+                (symbol, entry_key),
+            ).fetchone()
         return None
 
     row = _load_v3_trade_row()
+
+    # Prev/Next trade navigation with deterministic id tie-breaking
+    prev_id = None
+    next_id = None
+    if row is not None:
+        prev = db.execute(
+            """
+            SELECT id FROM trades
+            WHERE entry_datetime < ? OR (entry_datetime = ? AND id < ?)
+            ORDER BY entry_datetime DESC, id DESC
+            LIMIT 1
+            """,
+            (row["entry_datetime"], row["entry_datetime"], row["id"]),
+        ).fetchone()
+        if prev:
+            prev_id = prev["id"]
+        nxt = db.execute(
+            """
+            SELECT id FROM trades
+            WHERE entry_datetime > ? OR (entry_datetime = ? AND id > ?)
+            ORDER BY entry_datetime ASC, id ASC
+            LIMIT 1
+            """,
+            (row["entry_datetime"], row["entry_datetime"], row["id"]),
+        ).fetchone()
+        if nxt:
+            next_id = nxt["id"]
+
     trade_meta = None
     if row:
-        symbol = row["symbol"] or symbol or "AAPL"
+        td = trade_to_dict(row)
+        symbol = td["symbol"] or symbol or "AAPL"
         if not entry:
             entry = (row["entry_datetime"] or "").strip()
         if not exit_dt:
@@ -1411,49 +1778,31 @@ def v3_chart_view():
         if not exit_price and row["exit_price"] is not None:
             exit_price = str(row["exit_price"])
 
-        try:
-            size_val = float(row["quantity"] or 0)
-        except Exception:
-            size_val = None
-        try:
-            entry_val = float(row["entry_price"]) if row["entry_price"] is not None else None
-        except Exception:
-            entry_val = None
-        try:
-            exit_val = float(row["exit_price"]) if row["exit_price"] is not None else None
-        except Exception:
-            exit_val = None
-        try:
-            fees_val = float(row["ib_commission"] or 0)
-        except Exception:
-            fees_val = None
-
-        direction_val = (row["direction"] or "long").strip().lower()
-        pnl_abs = None
-        pnl_pct = None
-        if entry_val is not None and exit_val is not None and size_val is not None:
-            direction_sign = -1 if direction_val == "short" else 1
-            pnl_abs = (exit_val - entry_val) * size_val * direction_sign - (fees_val or 0)
-            entry_notional = abs(entry_val * size_val)
-            pnl_pct = (pnl_abs / entry_notional * 100) if entry_notional else None
-
         trade_meta = {
-            "trade_id": int(row["id"]) if row["id"] is not None else None,
+            "trade_id": int(row["id"]),
             "symbol": symbol,
-            "direction": direction_val,
-            "size": round(size_val, 4) if size_val is not None else None,
+            "direction": td["direction"],
+            "status": td["status"],
+            "size": round(float(td["size"]), 4) if td["size"] is not None else None,
             "entry_datetime": _fmt_hint(entry),
             "exit_datetime": _fmt_hint(exit_dt),
-            "entry_price": round(entry_val, 4) if entry_val is not None else None,
-            "exit_price": round(exit_val, 4) if exit_val is not None else None,
-            "fees": round(fees_val, 4) if fees_val is not None else None,
-            "pnl_abs": round(pnl_abs, 4) if pnl_abs is not None else None,
-            "pnl_pct": round(pnl_pct, 4) if pnl_pct is not None else None,
-            "r_multiple": None,
-            "setup": "v3 import",
+            "entry_price": round(float(td["entry_price"]), 4) if td["entry_price"] is not None else None,
+            "exit_price": round(float(td["exit_price"]), 4) if td["exit_price"] is not None else None,
+            "fees": round(float(td["fees"]), 4) if td["fees"] is not None else None,
+            "pnl_abs": round(float(td["pnl_abs"]), 4) if td["pnl_abs"] is not None else None,
+            "pnl_pct": round(float(td["pnl_pct"]), 4) if td["pnl_pct"] is not None else None,
+            "r_multiple": round(float(td["r_multiple"]), 4) if td["r_multiple"] is not None else None,
+            "setup": td["setup"],
+            "emotion": td["emotion"],
+            "market": td["market"],
+            "stop_loss": td["stop_loss"],
+            "take_profit": td["take_profit"],
+            "followed_plan": td["followed_plan"],
+            "rating": td["rating"],
+            "tags": td["tags"],
+            "notes": td["notes"],
         }
     else:
-        # Fallback when a row cannot be found but query string contains trade context.
         def _to_float_or_none(value):
             try:
                 return float(value)
@@ -1464,6 +1813,7 @@ def v3_chart_view():
             "trade_id": int(trade_id_raw) if trade_id_raw.isdigit() else None,
             "symbol": symbol,
             "direction": direction_qs or "long",
+            "status": "closed" if exit_price else "open",
             "size": _to_float_or_none(size_qs),
             "entry_datetime": _fmt_hint(entry),
             "exit_datetime": _fmt_hint(exit_dt),
@@ -1473,34 +1823,27 @@ def v3_chart_view():
             "pnl_abs": _to_float_or_none(pnl_qs),
             "pnl_pct": _to_float_or_none(pnl_pct_qs),
             "r_multiple": _to_float_or_none(r_multiple_qs),
-            "setup": setup_qs or "v3 import",
+            "setup": setup_qs,
+            "emotion": "",
+            "market": "",
+            "stop_loss": None,
+            "take_profit": None,
+            "followed_plan": None,
+            "rating": None,
+            "tags": "",
+            "notes": "",
         }
 
     campaign_extra_exit_epochs = []
     if campaign_trade_ids_raw:
-        ids = []
-        for part in campaign_trade_ids_raw.split(","):
-            part = part.strip()
-            if part.isdigit():
-                ids.append(int(part))
-
-        if ids and os.path.exists(V3_DB_PATH):
-            focused_id = None
-            if row and row["id"] is not None:
-                focused_id = int(row["id"])
-            elif trade_id_raw.isdigit():
-                focused_id = int(trade_id_raw)
-
-            conn_markers = sqlite3.connect(V3_DB_PATH)
-            conn_markers.row_factory = sqlite3.Row
-            try:
-                placeholders = ",".join(["?"] * len(ids))
-                marker_rows = conn_markers.execute(
-                    f"SELECT id, exit_datetime FROM trades WHERE id IN ({placeholders})",
-                    ids,
-                ).fetchall()
-            finally:
-                conn_markers.close()
+        ids = [int(p.strip()) for p in campaign_trade_ids_raw.split(",") if p.strip().isdigit()]
+        if ids:
+            focused_id = int(row["id"]) if (row and row["id"] is not None) else (int(trade_id_raw) if trade_id_raw.isdigit() else None)
+            placeholders = ",".join(["?"] * len(ids))
+            marker_rows = db.execute(
+                f"SELECT id, exit_datetime FROM trades WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
 
             seen_epochs = set()
             for marker_row in marker_rows:
@@ -1526,25 +1869,24 @@ def v3_chart_view():
         prev_id=prev_id,
         next_id=next_id,
         trade_meta=trade_meta,
+        embed_mode=embed_mode,
     )
 
 
 @app.route("/api/v3/ohlcv")
 def api_v3_ohlcv():
-    """Return OHLCV + EMA10/21 for a symbol via yfinance."""
-    symbol   = (request.args.get("symbol", "AAPL") or "AAPL").strip().upper()
-    interval = request.args.get("interval", "1h")
+    """Return OHLCV + EMA/SMA/VWAP series for a symbol via yfinance (with TTL caching)."""
+    symbol = (request.args.get("symbol", "AAPL") or "AAPL").strip().upper()
+    interval = (request.args.get("interval", "1h") or "1h").strip()
     entry_str = request.args.get("entry")
     exit_str = request.args.get("exit")
-    from datetime import datetime
-    import pytz
 
-    # Clamp to intervals yfinance actually supports
     valid_intervals = {"1m", "2m", "5m", "15m", "30m", "60m", "1h", "1d", "1wk", "1mo"}
     if interval not in valid_intervals:
-        return jsonify({"error": f"Interval '{interval}' is not supported by yfinance. Supported intervals: {', '.join(sorted(valid_intervals))}."}), 400
+        return jsonify({
+            "error": f"Interval '{interval}' is not supported by yfinance. Supported intervals: {', '.join(sorted(valid_intervals))}."
+        }), 400
 
-    # Pick fetch period based on interval limits
     period_map = {
         "1m": "7d", "2m": "60d", "5m": "60d",
         "15m": "60d", "30m": "60d", "60m": "730d",
@@ -1553,64 +1895,55 @@ def api_v3_ohlcv():
     period = period_map.get(interval, "60d")
     intraday_intervals = {"1m", "2m", "5m", "15m", "30m", "60m", "1h"}
     et_tz = ZoneInfo("America/New_York")
+    utc = ZoneInfo("UTC")
+
+    def _parse_date_arg(raw):
+        if not raw:
+            return None
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(raw[:16], fmt)
+            except Exception:
+                continue
+        return None
 
     try:
-        df = _run_yf_with_invalid_crumb_retry(
-            lambda: yf.download(
-                symbol,
-                period=period,
-                interval=interval,
-                progress=False,
-                auto_adjust=True,
+        cache_key = (symbol, interval)
+        ttl = _OHLCV_INTRADAY_TTL if interval in intraday_intervals else _OHLCV_DAILY_TTL
+        now = time.time()
+        with _CACHE_LOCK:
+            cached = _OHLCV_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < ttl:
+            df = cached[1].copy()
+        else:
+            df = _run_yf_with_invalid_crumb_retry(
+                lambda: yf.download(
+                    symbol,
+                    period=period,
+                    interval=interval,
+                    progress=False,
+                    auto_adjust=True,
+                )
             )
-        )
+            if not df.empty:
+                with _CACHE_LOCK:
+                    _OHLCV_CACHE[cache_key] = (now, df.copy())
+
         if df.empty:
             return jsonify({"error": "no data"}), 404
 
-        # Check if entry/exit are provided and if data covers the range
-        if entry_str:
-            try:
-                # Accept both 'YYYY-MM-DD HH:MM' and 'YYYY-MM-DDTHH:MM' and 'YYYY-MM-DD'
-                for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
-                    try:
-                        entry_dt = datetime.strptime(entry_str[:16], fmt)
-                        break
-                    except Exception:
-                        continue
-                else:
-                    entry_dt = None
-            except Exception:
-                entry_dt = None
-        else:
-            entry_dt = None
-        if exit_str:
-            try:
-                for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
-                    try:
-                        exit_dt = datetime.strptime(exit_str[:16], fmt)
-                        break
-                    except Exception:
-                        continue
-                else:
-                    exit_dt = None
-            except Exception:
-                exit_dt = None
-        else:
-            exit_dt = None
+        entry_dt = _parse_date_arg(entry_str)
+        exit_dt = _parse_date_arg(exit_str)
 
-        # If index is not tz-aware, localize to UTC then convert to ET
         idx = df.index
         if getattr(idx, "tz", None) is None:
             idx = idx.tz_localize("UTC").tz_convert(et_tz)
         elif str(idx.tz) != str(et_tz):
             idx = idx.tz_convert(et_tz)
-        # If already tz-aware and in ET, leave as is
         df.index = idx
 
-        # Validate entry/exit against available data range
         first_bar = df.index[0]
         last_bar = df.index[-1]
-        utc = ZoneInfo("UTC")
 
         if entry_dt:
             entry_dt_et = entry_dt.replace(tzinfo=et_tz)
@@ -1619,13 +1952,14 @@ def api_v3_ohlcv():
                 first_bar_display = first_bar.strftime("%Y-%m-%d %H:%M")
                 entry_display = entry_dt_et.strftime("%Y-%m-%d %H:%M")
             else:
-                # yfinance daily bars are timestamped at midnight UTC (= 20:00 ET prev day).
-                # Compare using UTC date to get the correct trading day.
                 is_before = entry_dt.date() < first_bar.astimezone(utc).date()
                 first_bar_display = first_bar.astimezone(utc).strftime("%Y-%m-%d")
                 entry_display = entry_dt.strftime("%Y-%m-%d")
             if is_before:
-                return jsonify({"error": f"Requested entry date {entry_display} is before first available OHLCV data ({first_bar_display}). Try a higher timeframe or a more recent entry date."}), 422
+                return jsonify({
+                    "error": f"Requested entry date {entry_display} is before first available OHLCV data ({first_bar_display}). Try a higher timeframe or a more recent entry date."
+                }), 422
+
         if exit_dt:
             exit_dt_et = exit_dt.replace(tzinfo=et_tz)
             if interval in intraday_intervals:
@@ -1633,32 +1967,24 @@ def api_v3_ohlcv():
                 last_bar_display = last_bar.strftime("%Y-%m-%d %H:%M")
                 exit_display = exit_dt_et.strftime("%Y-%m-%d %H:%M")
             else:
-                # yfinance daily bars are timestamped at midnight UTC (= 20:00 ET prev day).
-                # Compare using UTC date to get the correct trading day.
                 is_after = exit_dt.date() > last_bar.astimezone(utc).date()
                 last_bar_display = last_bar.astimezone(utc).strftime("%Y-%m-%d")
                 exit_display = exit_dt.strftime("%Y-%m-%d")
             if is_after:
-                return jsonify({"error": f"Requested exit date {exit_display} is after last available OHLCV data ({last_bar_display}). Try a higher timeframe or a more recent exit date."}), 422
+                return jsonify({
+                    "error": f"Requested exit date {exit_display} is after last available OHLCV data ({last_bar_display}). Try a higher timeframe or a more recent exit date."
+                }), 422
 
-        # Flatten MultiIndex columns if present
-        if isinstance(df.columns, type(df.columns)) and hasattr(df.columns, "levels"):
+        if hasattr(df.columns, "levels"):
             df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
 
-        # Normalize intraday data to ET market session (09:30-16:00).
         if interval in intraday_intervals and not df.empty:
-            idx = df.index
-            if getattr(idx, "tz", None) is None:
-                idx = idx.tz_localize("UTC")
-            idx = idx.tz_convert(et_tz)
-            df = df.copy()
-            df.index = idx
             df = df.between_time("09:30", "16:00", inclusive="left")
 
-        df = df.dropna(subset=["Close"])
-        df = df.sort_index()
+        df = df.dropna(subset=["Close"]).sort_index()
+        if df.empty:
+            return jsonify({"error": "no data in regular market session"}), 404
 
-        # Compute moving averages via pandas
         ema6 = df["Close"].ewm(span=6, adjust=False).mean()
         ema10 = df["Close"].ewm(span=10, adjust=False).mean()
         ema20 = df["Close"].ewm(span=20, adjust=False).mean()
@@ -1677,41 +2003,28 @@ def api_v3_ohlcv():
             session_vwap = df["Close"]
 
         def _bar_timestamp(ts_value):
-            """
-            For daily/weekly/monthly bars, if the index hour >= 16, shift the date forward by one day before setting the timestamp to 12:00 ET.
-            For intraday, use the actual timestamp.
-            """
             if interval in intraday_intervals:
                 return int(ts_value.timestamp())
-            # For daily/weekly/monthly, shift date if hour >= 16
             d = ts_value.date()
-            if hasattr(ts_value, 'hour') and ts_value.hour >= 16:
-                from datetime import timedelta
+            if hasattr(ts_value, "hour") and ts_value.hour >= 16:
                 d = d + timedelta(days=1)
             dt_et = datetime(d.year, d.month, d.day, 12, 0, tzinfo=et_tz)
             return int(dt_et.timestamp())
 
         candles, volume, close_line, e6, e10, e20, e21, s50, s200, vwap = [], [], [], [], [], [], [], [], [], []
-        debug_rows = []
-        for idx, (ts, row) in enumerate(df.iterrows()):
+        for ts, row in df.iterrows():
             t = _bar_timestamp(ts)
-            if idx >= len(df) - 5:
-                # Print debug info for last 5 bars
-                from datetime import datetime as dt, timezone
-                dt_utc = dt.fromtimestamp(t, tz=timezone.utc)
-            candles.append({
-                "time": t,
-                "open":  round(float(row["Open"]),  4),
-                "high":  round(float(row["High"]),  4),
-                "low":   round(float(row["Low"]),   4),
-                "close": round(float(row["Close"]), 4),
-            })
+            o_v = round(float(row["Open"]), 4)
+            h_v = round(float(row["High"]), 4)
+            l_v = round(float(row["Low"]), 4)
+            c_v = round(float(row["Close"]), 4)
+            candles.append({"time": t, "open": o_v, "high": h_v, "low": l_v, "close": c_v})
             volume.append({
-                "time":  t,
+                "time": t,
                 "value": round(float(row["Volume"]), 0),
-                "color": "#26a69a" if float(row["Close"]) >= float(row["Open"]) else "#ef5350",
+                "color": "#26a69a" if c_v >= o_v else "#ef5350",
             })
-            close_line.append({"time": t, "value": round(float(row["Close"]), 4)})
+            close_line.append({"time": t, "value": c_v})
 
         for ts, v6, v10, v20, v21, v50, v200, vvwap in zip(df.index, ema6, ema10, ema20, ema21, sma50, sma200, session_vwap):
             t = _bar_timestamp(ts)
@@ -1723,23 +2036,24 @@ def api_v3_ohlcv():
             s200.append({"time": t, "value": round(float(v200), 4)})
             vwap.append({"time": t, "value": round(float(vvwap), 4)})
 
-        
-        for c in candles[-3:]:
-            t = c["time"]
-            dt_utc = dt.fromtimestamp(t, tz=timezone.utc)
-            dt_et = dt_utc.astimezone(et_tz)
-
         company = ""
-        try:
-            info = _run_yf_with_invalid_crumb_retry(lambda: (yf.Ticker(symbol).info or {}))
-            company = (
-                info.get("shortName")
-                or info.get("longName")
-                or info.get("displayName")
-                or ""
-            )
-        except Exception:
-            company = ""
+        with _CACHE_LOCK:
+            cached_info = _COMPANY_INFO_CACHE.get(symbol)
+        if cached_info and (now - cached_info[0]) < _COMPANY_INFO_TTL:
+            company = cached_info[1]
+        else:
+            try:
+                info = _run_yf_with_invalid_crumb_retry(lambda: (yf.Ticker(symbol).info or {}))
+                company = (
+                    info.get("shortName")
+                    or info.get("longName")
+                    or info.get("displayName")
+                    or ""
+                )
+                with _CACHE_LOCK:
+                    _COMPANY_INFO_CACHE[symbol] = (now, company)
+            except Exception:
+                company = ""
 
         return jsonify({
             "symbol": symbol,
@@ -1765,168 +2079,127 @@ def api_v3_ohlcv():
 # ---------- Position size calculator ----------
 @app.route("/api/position-size")
 def api_position_size():
-    """Given account, risk %, entry, stop -> shares."""
+    """Given account, risk %, entry, stop -> shares, position value, and R targets."""
     try:
-        capital = float(get_setting("starting_capital", 10000)) + sum(
-            t["pnl_abs"] for t in closed_trades(all_trades_dicts()))
+        db = get_db()
+        interest_row = db.execute("SELECT COALESCE(SUM(net_interest), 0) AS total FROM interest_entries").fetchone()
+        cash_interest = float(interest_row["total"] or 0) if interest_row else 0.0
+        capital = (
+            float(get_setting("starting_capital", 10000))
+            + sum(t["pnl_abs"] for t in closed_trades(all_trades_dicts()))
+            + cash_interest
+        )
         risk_pct = float(request.args.get("risk_pct", 1))
         entry = float(request.args["entry"])
         stop = float(request.args["stop"])
-        risk_amount = capital * risk_pct / 100
+        if risk_pct <= 0 or entry <= 0 or stop <= 0:
+            return jsonify({"error": "Risk %, entry, and stop must be positive numbers."}), 400
         per_unit = abs(entry - stop)
-        size = risk_amount / per_unit if per_unit > 0 else 0
-        return jsonify({"size": round(size, 4), "risk_amount": round(risk_amount, 2),
-                        "capital": round(capital, 2)})
+        if per_unit <= 0:
+            return jsonify({"error": "Entry and stop loss cannot be equal."}), 400
+        risk_amount = capital * risk_pct / 100.0
+        size = risk_amount / per_unit
+        position_value = size * entry
+        position_pct = (position_value / capital * 100.0) if capital > 0 else 0.0
+        direction = "long" if entry > stop else "short"
+        sign = 1 if direction == "long" else -1
+        return jsonify({
+            "size": round(size, 4),
+            "shares_floor": int(size),
+            "risk_amount": round(risk_amount, 2),
+            "capital": round(capital, 2),
+            "position_value": round(position_value, 2),
+            "position_pct": round(position_pct, 1),
+            "direction": direction,
+            "targets": {
+                "1R": round(entry + sign * per_unit, 2),
+                "2R": round(entry + sign * 2 * per_unit, 2),
+                "3R": round(entry + sign * 3 * per_unit, 2),
+            },
+        })
     except Exception as e:
         return jsonify({"error": str(e)}), 400
 
 # ---------- Analytics ----------
 @app.route("/analytics")
 def analytics():
-
-    # Get year filter from query param
     year = request.args.get("year", None)
-    closed_positions = []
+    db = get_db()
+    _ensure_auxiliary_tables(db)
 
-    # Query available years for filter
-    years = []
-    if os.path.exists(V3_DB_PATH):
-        conn = sqlite3.connect(V3_DB_PATH)
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT DISTINCT substr(entry_datetime, 1, 4) as year FROM trades UNION SELECT DISTINCT substr(exit_datetime, 1, 4) as year FROM trades ORDER BY year DESC;")
-            years = [int(row[0]) for row in cur.fetchall() if row[0]]
-        finally:
-            conn.close()
-    # Add 'All years' option at the beginning
-    years_with_all = ['all'] + years if years else ['all']
+    all_trades = all_trades_dicts()
 
-    def _to_iso(dt_text):
-        text = (dt_text or "").strip()
-        if len(text) >= 12 and text[:12].isdigit():
-            return f"{text[0:4]}-{text[4:6]}-{text[6:8]} {text[8:10]}:{text[10:12]}"
-        return text or None
+    years_set = set()
+    for t in all_trades:
+        for dt in (t.get("entry_datetime"), t.get("exit_datetime")):
+            if dt and len(str(dt)) >= 4 and str(dt)[:4].isdigit():
+                years_set.add(int(str(dt)[:4]))
+    years_with_all = ["all"] + sorted(years_set, reverse=True)
 
-    if os.path.exists(V3_DB_PATH):
-        conn = sqlite3.connect(V3_DB_PATH)
-        conn.row_factory = sqlite3.Row
-        try:
-            query = """
-                SELECT id, symbol, entry_datetime, exit_datetime, entry_price, exit_price, quantity, ib_commission
-                FROM trades
-                WHERE exit_datetime IS NOT NULL
-                  AND exit_price IS NOT NULL
-            """
-            params = []
-            # Only filter by year if a specific year is selected and not 'all'
-            if year and year != 'all':
-                query += " AND (substr(entry_datetime, 1, 4) = ? OR substr(exit_datetime, 1, 4) = ?)"
-                params = [year, year]
-            query += " ORDER BY entry_datetime ASC, id ASC"
-            rows = conn.execute(query, params).fetchall()
-        finally:
-            conn.close()
-
-        for r in rows:
-            size = float(r["quantity"] or 0)
-            entry_price = float(r["entry_price"] or 0)
-            exit_price = float(r["exit_price"] or 0)
-            fees = float(r["ib_commission"] or 0)
-
-            pnl_abs = (exit_price - entry_price) * size - fees
-            cost = entry_price * size
-            pnl_pct = (pnl_abs / cost * 100) if cost else None
-
-            closed_positions.append(
-                {
-                    "id": int(r["id"]),
-                    "ticker": r["symbol"],
-                    "direction": "long",
-                    "entry_date": _to_iso(r["entry_datetime"]),
-                    "exit_date": _to_iso(r["exit_datetime"]),
-                    "entry_price": round(entry_price, 4),
-                    "exit_price": round(exit_price, 4),
-                    "size": round(size, 4),
-                    "fees": round(fees, 4),
-                    "setup": "v3 import",
-                    "emotion": None,
-                    "market": None,
-                    "followed_plan": None,
-                    "status": "closed",
-                    "pnl_abs": round(pnl_abs, 4),
-                    "pnl_pct": None if pnl_pct is None else round(pnl_pct, 4),
-                    "r_multiple": None,
-                }
-            )
-
+    # Build campaign mapping across full trade history so bar clicks always match /v3/trades
     campaign_id_by_trade_id = {}
-    if os.path.exists(V3_DB_PATH):
-        conn = sqlite3.connect(V3_DB_PATH)
-        conn.row_factory = sqlite3.Row
-        try:
-            lifecycle_rows = conn.execute(
-                """
-                SELECT id, symbol, entry_datetime, exit_datetime, entry_price, exit_price, quantity, ib_commission, direction
-                FROM trades
-                ORDER BY entry_datetime ASC, id ASC
-                """
-            ).fetchall()
-        finally:
-            conn.close()
+    for campaign in build_trade_campaigns(all_trades):
+        campaign_id = campaign.get("campaign_id")
+        for trade in campaign.get("trades") or []:
+            trade_id = trade.get("id")
+            if trade_id is not None and campaign_id:
+                campaign_id_by_trade_id[int(trade_id)] = campaign_id
 
-        def _to_iso_v3(dt_text):
-            text = (dt_text or "").strip()
-            if len(text) >= 12 and text[:12].isdigit():
-                return f"{text[0:4]}-{text[4:6]}-{text[6:8]} {text[8:10]}:{text[10:12]}"
-            return text or None
+    closed_positions = [t for t in all_trades if t["status"] == "closed" and t["pnl_abs"] is not None]
+    if year and str(year) != "all":
+        year_str = str(year)
+        closed_positions = [
+            t for t in closed_positions
+            if str(t.get("entry_datetime") or "").startswith(year_str)
+            or str(t.get("exit_datetime") or "").startswith(year_str)
+        ]
 
-        lifecycle_trades = []
-        for r in lifecycle_rows:
-            entry_iso = _to_iso_v3(r["entry_datetime"])
-            exit_iso = _to_iso_v3(r["exit_datetime"])
-            lifecycle_trades.append(
-                {
-                    "id": int(r["id"]),
-                    "symbol": r["symbol"],
-                    "ticker": r["symbol"],
-                    "direction": (r["direction"] or "long"),
-                    "entry_datetime": r["entry_datetime"],
-                    "entry_date": entry_iso,
-                    "exit_date": exit_iso,
-                    "entry_price": float(r["entry_price"] or 0),
-                    "exit_price": None if r["exit_price"] is None else float(r["exit_price"] or 0),
-                    "size": float(r["quantity"] or 0),
-                    "fees": float(r["ib_commission"] or 0),
-                    "status": "closed" if exit_iso else "open",
-                }
-            )
-
-        for campaign in build_trade_campaigns(lifecycle_trades):
-            campaign_id = campaign.get("campaign_id")
-            for trade in campaign.get("trades") or []:
-                trade_id = trade.get("id")
-                if trade_id is not None and campaign_id:
-                    campaign_id_by_trade_id[int(trade_id)] = campaign_id
-
-    def group_pnl(key_fn):
-        d = defaultdict(lambda: {"pnl": 0, "count": 0, "wins": 0})
+    def group_pnl(key_fn, sort_by_label=False):
+        d = defaultdict(lambda: {"pnl": 0.0, "count": 0, "wins": 0})
         for t in closed_positions:
             k = key_fn(t) or "—"
             d[k]["pnl"] += t["pnl_abs"]
             d[k]["count"] += 1
-            if t["pnl_abs"] > 0: d[k]["wins"] += 1
-        return [{"label": k, "pnl": round(v["pnl"], 2), "count": v["count"],
-                 "win_rate": round(v["wins"]/v["count"]*100, 1) if v["count"] else 0}
-                for k, v in sorted(d.items(), key=lambda x: -x[1]["pnl"])]
+            if t["pnl_abs"] > 0:
+                d[k]["wins"] += 1
+        items = [
+            {
+                "label": k,
+                "pnl": round(v["pnl"], 2),
+                "count": v["count"],
+                "win_rate": round(v["wins"] / v["count"] * 100, 1) if v["count"] else 0,
+            }
+            for k, v in d.items()
+        ]
+        if sort_by_label:
+            items.sort(key=lambda x: x["label"])
+        else:
+            items.sort(key=lambda x: -x["pnl"])
+        return items
 
-    by_setup = group_pnl(lambda t: t["setup"])
-    by_emotion = group_pnl(lambda t: t["emotion"])
+    by_setup = group_pnl(lambda t: t.get("setup") or "Unannotated")
+    by_emotion = group_pnl(lambda t: t.get("emotion") or "Unannotated")
     by_asset = group_pnl(lambda t: t["ticker"])
-    by_market = group_pnl(lambda t: t["market"])
-    by_dow = group_pnl(lambda t: ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"][(parse_trade_datetime(t["exit_date"] or t["entry_date"]) or datetime.min).weekday()])
-    by_hour = group_pnl(lambda t: f"{(parse_trade_datetime(t['entry_date']) or datetime.min).hour:02d}:00")
-    by_plan = group_pnl(lambda t: "Followed plan ✅" if t["followed_plan"] == 1 else ("Broke plan ❌" if t["followed_plan"] == 0 else "—"))
-    ordered_trades = sorted(closed_positions, key=lambda t: (t["exit_date"] or t["entry_date"], t["entry_date"], t["id"]))
+    by_market = group_pnl(lambda t: t.get("market") or "Unannotated")
+    by_direction = group_pnl(lambda t: (t.get("direction") or "long").title())
+    by_month = group_pnl(
+        lambda t: (t.get("exit_date") or t.get("entry_date") or "")[:7] or "—",
+        sort_by_label=True,
+    )
+    by_dow = group_pnl(
+        lambda t: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][
+            (parse_trade_datetime(t["exit_date"] or t["entry_date"]) or datetime.min).weekday()
+        ]
+    )
+    by_hour = group_pnl(
+        lambda t: f"{(parse_trade_datetime(t['entry_date']) or datetime.min).hour:02d}:00",
+        sort_by_label=True,
+    )
+    by_plan = group_pnl(
+        lambda t: "Followed plan ✅" if t["followed_plan"] == 1 else ("Broke plan ❌" if t["followed_plan"] == 0 else "Unannotated")
+    )
+
+    ordered_trades = sorted(closed_positions, key=lambda t: (t["exit_date"] or t["entry_date"] or "", t["entry_date"] or "", t["id"]))
     trade_histogram = [
         {
             "index": idx,
@@ -1948,35 +2221,66 @@ def analytics():
 
     # --- Trade impact analysis and sizing rule ---
     impact_trades = []
+    pos_vals = []
     for t in closed_positions:
         if t.get("size") and t.get("entry_price") and t.get("exit_price") is not None:
-            position_value = t["size"] * t["entry_price"]
-            if t["direction"] == "long":
-                ret = (t["exit_price"] - t["entry_price"]) / t["entry_price"]
-            else:
+            position_value = abs(t["size"] * t["entry_price"])
+            pos_vals.append(position_value)
+            if t["direction"] == "short":
                 ret = (t["entry_price"] - t["exit_price"]) / t["entry_price"]
+            else:
+                ret = (t["exit_price"] - t["entry_price"]) / t["entry_price"]
             impact = position_value * ret
             impact_trades.append({
                 "id": t["id"],
+                "campaign_id": campaign_id_by_trade_id.get(t["id"]),
                 "ticker": t["ticker"],
+                "direction": t["direction"],
                 "entry_date": t["entry_date"],
                 "exit_date": t["exit_date"],
                 "position_value": position_value,
                 "pnl": t["pnl_abs"],
                 "return": ret,
-                "impact": impact
+                "impact": impact,
             })
-    impact_trades = sorted(impact_trades, key=lambda x: x["impact"])[:10]  # 10 worst
-    median_size = float(np.median([t["size"] * t["entry_price"] for t in closed_positions if t.get("size") and t.get("entry_price")])) if closed_positions else 0
+    impact_trades = sorted(impact_trades, key=lambda x: x["impact"])[:10]
+    median_size = float(np.median(pos_vals)) if pos_vals else 0.0
 
-    return render_template("analytics.html",
-        by_setup=by_setup, by_emotion=by_emotion, by_asset=by_asset,
-        by_market=by_market, by_dow=by_dow, by_hour=by_hour, by_plan=by_plan,
+    # Summary KPIs for selected year
+    total_pnl_y = round(sum(t["pnl_abs"] for t in closed_positions), 2)
+    wins_y = [t for t in closed_positions if t["pnl_abs"] > 0]
+    losses_y = [t for t in closed_positions if t["pnl_abs"] < 0]
+    gross_w = sum(t["pnl_abs"] for t in wins_y)
+    gross_l = abs(sum(t["pnl_abs"] for t in losses_y))
+    analytics_summary = {
+        "trades": len(closed_positions),
+        "wins": len(wins_y),
+        "losses": len(losses_y),
+        "win_rate": round(len(wins_y) / len(closed_positions) * 100, 1) if closed_positions else 0.0,
+        "total_pnl": total_pnl_y,
+        "profit_factor": round(gross_w / gross_l, 2) if gross_l else None,
+        "total_fees": round(sum(float(t.get("fees") or 0) for t in closed_positions), 2),
+    }
+
+    selected_year = int(year) if (year and str(year).isdigit()) else "all"
+    return render_template(
+        "analytics.html",
+        by_setup=by_setup,
+        by_emotion=by_emotion,
+        by_asset=by_asset,
+        by_market=by_market,
+        by_direction=by_direction,
+        by_month=by_month,
+        by_dow=by_dow,
+        by_hour=by_hour,
+        by_plan=by_plan,
         trade_histogram=trade_histogram,
         worst_trades=impact_trades,
         suggested_sizing_rule=median_size,
+        analytics_summary=analytics_summary,
         years=years_with_all,
-        year=year if year else 'all')
+        year=selected_year,
+    )
 
 
 @app.route("/v3")
@@ -1992,75 +2296,74 @@ def v3_overview():
 
     recent_rows = []
     v3_available = False
-    just_added = int(request.args.get("just_added", 0))
-
-    def _fmt_v3_dt(value):
-        text = (value or "").strip()
-        if len(text) >= 12 and text[:12].isdigit():
-            return f"{text[0:4]}-{text[4:6]}-{text[6:8]} {text[8:10]}:{text[10:12]}"
-        return text or "—"
+    try:
+        just_added = int(request.args.get("just_added", 0))
+    except ValueError:
+        just_added = 0
 
     if os.path.exists(V3_DB_PATH):
-        conn = sqlite3.connect(V3_DB_PATH)
-        conn.row_factory = sqlite3.Row
-        try:
-            table_exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trades' LIMIT 1"
+        db = get_db()
+        table_exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trades' LIMIT 1"
+        ).fetchone()
+        if table_exists:
+            v3_available = True
+            row = db.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_rows,
+                    SUM(CASE WHEN exit_datetime IS NOT NULL THEN 1 ELSE 0 END) AS closed_rows,
+                    SUM(CASE WHEN exit_datetime IS NULL THEN 1 ELSE 0 END) AS open_rows,
+                    COUNT(DISTINCT symbol) AS symbols,
+                    COALESCE(SUM(ib_commission), 0) AS total_commission,
+                    COALESCE(SUM(
+                        CASE
+                            WHEN exit_datetime IS NOT NULL AND exit_price IS NOT NULL THEN
+                                CASE
+                                    WHEN LOWER(COALESCE(direction, 'long')) = 'short'
+                                    THEN ((entry_price - exit_price) * quantity) - ib_commission
+                                    ELSE ((exit_price - entry_price) * quantity) - ib_commission
+                                END
+                            ELSE 0
+                        END
+                    ), 0) AS realized_pnl
+                FROM trades
+                """
             ).fetchone()
-            if table_exists:
-                v3_available = True
-                row = conn.execute(
-                    """
-                    SELECT
-                        COUNT(*) AS total_rows,
-                        SUM(CASE WHEN exit_datetime IS NOT NULL THEN 1 ELSE 0 END) AS closed_rows,
-                        SUM(CASE WHEN exit_datetime IS NULL THEN 1 ELSE 0 END) AS open_rows,
-                        COUNT(DISTINCT symbol) AS symbols,
-                        COALESCE(SUM(ib_commission), 0) AS total_commission,
-                        COALESCE(SUM(
-                            CASE
-                                WHEN exit_datetime IS NOT NULL AND exit_price IS NOT NULL
-                                THEN ((exit_price - entry_price) * quantity) - ib_commission
-                                ELSE 0
-                            END
-                        ), 0) AS realized_pnl
-                    FROM trades
-                    """
-                ).fetchone()
 
-                summary = {
-                    "total_rows": int(row["total_rows"] or 0),
-                    "closed_rows": int(row["closed_rows"] or 0),
-                    "open_rows": int(row["open_rows"] or 0),
-                    "symbols": int(row["symbols"] or 0),
-                    "total_commission": round(float(row["total_commission"] or 0), 2),
-                    "realized_pnl": round(float(row["realized_pnl"] or 0), 2),
-                }
+            summary = {
+                "total_rows": int(row["total_rows"] or 0),
+                "closed_rows": int(row["closed_rows"] or 0),
+                "open_rows": int(row["open_rows"] or 0),
+                "symbols": int(row["symbols"] or 0),
+                "total_commission": round(float(row["total_commission"] or 0), 2),
+                "realized_pnl": round(float(row["realized_pnl"] or 0), 2),
+            }
 
-                rows = conn.execute(
-                    """
-                    SELECT symbol, entry_datetime, exit_datetime, quantity, entry_price, exit_price, ib_commission
-                    FROM trades
-                    ORDER BY id DESC
-                    LIMIT 20
-                    """
-                ).fetchall()
-                for r in rows:
-                    recent_rows.append(
-                        {
-                            "symbol": r["symbol"],
-                            "entry_datetime": _fmt_v3_dt(r["entry_datetime"]),
-                            "exit_datetime": _fmt_v3_dt(r["exit_datetime"]),
-                            "quantity": round(float(r["quantity"] or 0), 2),
-                            "entry_price": round(float(r["entry_price"] or 0), 2),
-                            "exit_price": None if r["exit_price"] is None else round(float(r["exit_price"] or 0), 2),
-                            "ib_commission": round(float(r["ib_commission"] or 0), 2),
-                        }
-                    )
-                if just_added > 0:
-                    recent_rows = recent_rows[:just_added]
-        finally:
-            conn.close()
+            rows = db.execute(
+                """
+                SELECT id, symbol, direction, entry_datetime, exit_datetime, quantity, entry_price, exit_price, ib_commission
+                FROM trades
+                ORDER BY id DESC
+                LIMIT 20
+                """
+            ).fetchall()
+            for r in rows:
+                td = trade_to_dict(r)
+                recent_rows.append({
+                    "id": int(r["id"]),
+                    "symbol": r["symbol"],
+                    "direction": td["direction"],
+                    "entry_datetime": compact_dt_to_iso(r["entry_datetime"]) or "—",
+                    "exit_datetime": compact_dt_to_iso(r["exit_datetime"]) or "—",
+                    "quantity": round(float(r["quantity"] or 0), 2),
+                    "entry_price": round(float(r["entry_price"] or 0), 2),
+                    "exit_price": None if r["exit_price"] is None else round(float(r["exit_price"] or 0), 2),
+                    "ib_commission": round(float(r["ib_commission"] or 0), 2),
+                    "pnl_abs": None if td["pnl_abs"] is None else round(float(td["pnl_abs"]), 2),
+                })
+            if just_added > 0:
+                recent_rows = recent_rows[:just_added]
 
     return render_template(
         "v3_overview.html",
@@ -2073,37 +2376,7 @@ def v3_overview():
 @app.route("/v3/import", methods=["GET", "POST"])
 def v3_import():
     v3_init_db(V3_DB_PATH)
-    v3_conn = sqlite3.connect(V3_DB_PATH)
-    v3_conn.row_factory = sqlite3.Row
-    try:
-        v3_conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS v3_flex_credentials (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                token TEXT NOT NULL,
-                query_id TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )
-            """
-        )
-        v3_conn.commit()
-        cred_row = v3_conn.execute(
-            """
-            SELECT token, query_id
-            FROM v3_flex_credentials
-            ORDER BY id DESC
-            LIMIT 1
-            """
-        ).fetchone()
-    finally:
-        v3_conn.close()
-
-    token_saved = ((cred_row["token"] if cred_row else "") or "").strip() or (get_setting("v3_ibkr_token", "") or "").strip()
-    query_id_saved = ((cred_row["query_id"] if cred_row else "") or "").strip() or (get_setting("v3_ibkr_query_id", "") or "").strip()
-
-    # Backward-compatible fallback to legacy IBKR settings.
-    token = token_saved or (get_setting("ibkr_token", "") or "").strip()
-    query_id = query_id_saved or (get_setting("ibkr_query_id", "") or "").strip()
+    token, query_id = _get_flex_credentials()
 
     if request.method == "POST":
         source_mode = (request.form.get("source_mode", "") or "").strip().lower()
@@ -2133,19 +2406,19 @@ def v3_import():
 
             elif source_mode == "flex":
                 if not token or not query_id:
-                    raise ValueError("Flex credentials are not configured. Save token/query ID in settings first.")
+                    raise ValueError("Flex credentials are not configured. Save token/query ID in Settings first.")
                 xml = fetch_flex_report(token, query_id)
                 rows = v3_parse_trades_xml(xml)
 
             else:
                 raise ValueError("Choose an import source: HTML upload or Flex query.")
 
-
             closed_rows, open_rows = v3_build_trade_rows(rows)
-            
-            from v3_import_ibkr_trades import merge_open_trades as v3_merge_open_trades, aggregate_closed_trades as v3_aggregate_closed_trades
+            from v3_import_ibkr_trades import (
+                merge_open_trades as v3_merge_open_trades,
+                aggregate_closed_trades as v3_aggregate_closed_trades,
+            )
             closed_rows_agg = v3_aggregate_closed_trades(closed_rows)
-
             open_rows_merged = v3_merge_open_trades(open_rows)
             inserted_closed, skipped_closed = v3_insert_trades(V3_DB_PATH, closed_rows_agg)
             inserted_open, skipped_open = v3_insert_trades(V3_DB_PATH, open_rows_merged)
@@ -2164,7 +2437,7 @@ def v3_import():
                 if skipped:
                     flash(f"⚠️ Skipped {skipped} duplicate row(s).", "warning")
 
-            return redirect(url_for("v3_overview",just_added=inserted))
+            return redirect(url_for("v3_overview", just_added=inserted))
 
         except Exception as e:
             app.logger.exception("v3 import failed")
@@ -2181,37 +2454,7 @@ def v3_import():
 def api_v3_flex_raw():
     """Debug endpoint: return raw Flex XML for the configured v3 credentials."""
     v3_init_db(V3_DB_PATH)
-    v3_conn = sqlite3.connect(V3_DB_PATH)
-    v3_conn.row_factory = sqlite3.Row
-    try:
-        v3_conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS v3_flex_credentials (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                token TEXT NOT NULL,
-                query_id TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )
-            """
-        )
-        v3_conn.commit()
-        cred_row = v3_conn.execute(
-            """
-            SELECT token, query_id
-            FROM v3_flex_credentials
-            ORDER BY id DESC
-            LIMIT 1
-            """
-        ).fetchone()
-    finally:
-        v3_conn.close()
-
-    token_saved = ((cred_row["token"] if cred_row else "") or "").strip() or (get_setting("v3_ibkr_token", "") or "").strip()
-    query_id_saved = ((cred_row["query_id"] if cred_row else "") or "").strip() or (get_setting("v3_ibkr_query_id", "") or "").strip()
-
-    # Backward-compatible fallback to legacy IBKR settings.
-    token = token_saved or (get_setting("ibkr_token", "") or "").strip()
-    query_id = query_id_saved or (get_setting("ibkr_query_id", "") or "").strip()
+    token, query_id = _get_flex_credentials()
 
     if not token or not query_id:
         return jsonify({
@@ -2228,15 +2471,21 @@ def api_v3_flex_raw():
     if not (xml or "").strip():
         return jsonify({"ok": False, "error": "Flex query returned empty payload."}), 502
 
-    # Use plain text so browsers show the full payload directly for debugging.
     return Response(xml, mimetype="text/plain; charset=utf-8")
 
 # ---------- Calendar ----------
 @app.route("/calendar")
 def calendar_view():
-    year = int(request.args.get("year", date.today().year))
-    month = int(request.args.get("month", date.today().month))
-    daily = defaultdict(lambda: {"pnl": 0, "count": 0})
+    today_dt = date.today()
+    try:
+        year = int(request.args.get("year", today_dt.year))
+        month = int(request.args.get("month", today_dt.month))
+        if not (1 <= month <= 12) or not (1970 <= year <= 2100):
+            raise ValueError
+    except ValueError:
+        year, month = today_dt.year, today_dt.month
+
+    daily = defaultdict(lambda: {"pnl": 0.0, "count": 0})
 
     def _v3_day(dt_text):
         text = (dt_text or "").strip()
@@ -2245,14 +2494,10 @@ def calendar_view():
         return (text or "")[:10] or None
 
     if os.path.exists(V3_DB_PATH):
-        conn = sqlite3.connect(V3_DB_PATH)
-        conn.row_factory = sqlite3.Row
-        try:
-            rows = conn.execute(
-                "SELECT entry_datetime, exit_datetime, entry_price, exit_price, quantity, ib_commission FROM trades"
-            ).fetchall()
-        finally:
-            conn.close()
+        db = get_db()
+        rows = db.execute(
+            "SELECT entry_datetime, exit_datetime, entry_price, exit_price, quantity, ib_commission, direction FROM trades"
+        ).fetchall()
 
         for r in rows:
             entry_day = _v3_day(r["entry_datetime"])
@@ -2269,14 +2514,25 @@ def calendar_view():
                 entry_price = float(r["entry_price"] or 0)
                 exit_price = float(r["exit_price"] or 0)
                 fees = float(r["ib_commission"] or 0)
-                pnl = (exit_price - entry_price) * size - fees
+                direction_sign = -1 if str(r["direction"] or "long").strip().lower() == "short" else 1
+                pnl = (exit_price - entry_price) * size * direction_sign - fees
                 daily[exit_day]["pnl"] += pnl
 
-    # Build month grid (weeks)
+    # High-impact macro events overlay (cached, fail-safe)
+    macro_by_day = {}
+    try:
+        for item in get_high_importance_days():
+            d_iso = item["date"].isoformat()
+            macro_by_day[d_iso] = item["events"]
+    except Exception:
+        pass
+
     import calendar as cal
     cal.setfirstweekday(cal.MONDAY)
     weeks = cal.monthcalendar(year, month)
     grid = []
+    today_iso = today_dt.isoformat()
+    active_days_pnl = []
     for week in weeks:
         row = []
         for d in week:
@@ -2284,18 +2540,49 @@ def calendar_view():
                 row.append(None)
             else:
                 key = f"{year:04d}-{month:02d}-{d:02d}"
-                info = daily.get(key, {"pnl": 0, "count": 0})
-                row.append({"day": d, "date": key, "pnl": round(info["pnl"], 2), "count": info["count"]})
+                info = daily.get(key, {"pnl": 0.0, "count": 0})
+                pnl_rounded = round(info["pnl"], 2)
+                if info["count"] and pnl_rounded != 0:
+                    active_days_pnl.append((key, pnl_rounded))
+                row.append({
+                    "day": d,
+                    "date": key,
+                    "pnl": pnl_rounded,
+                    "count": info["count"],
+                    "is_today": key == today_iso,
+                    "macro_events": macro_by_day.get(key, []),
+                })
         grid.append(row)
 
-    prev_month = (date(year, month, 1) - timedelta(days=1))
+    prev_month = date(year, month, 1) - timedelta(days=1)
     next_month_first = (date(year, month, 28) + timedelta(days=4)).replace(day=1)
     month_pnl = sum(d["pnl"] for week in grid for d in week if d)
-    return render_template("calendar.html",
-        year=year, month=month, grid=grid, month_pnl=round(month_pnl, 2),
+    green_days = sum(1 for _, p in active_days_pnl if p > 0)
+    red_days = sum(1 for _, p in active_days_pnl if p < 0)
+    month_summary = {
+        "trading_days": len(active_days_pnl),
+        "green_days": green_days,
+        "red_days": red_days,
+        "day_win_rate": round(green_days / len(active_days_pnl) * 100, 1) if active_days_pnl else 0.0,
+        "best_day": max(active_days_pnl, key=lambda x: x[1]) if active_days_pnl else None,
+        "worst_day": min(active_days_pnl, key=lambda x: x[1]) if active_days_pnl else None,
+    }
+
+    return render_template(
+        "calendar.html",
+        year=year,
+        month=month,
+        grid=grid,
+        month_pnl=round(month_pnl, 2),
+        month_summary=month_summary,
         month_name=date(year, month, 1).strftime("%B %Y"),
-        prev_y=prev_month.year, prev_m=prev_month.month,
-        next_y=next_month_first.year, next_m=next_month_first.month)
+        prev_y=prev_month.year,
+        prev_m=prev_month.month,
+        next_y=next_month_first.year,
+        next_m=next_month_first.month,
+        today_y=today_dt.year,
+        today_m=today_dt.month,
+    )
 
 # ---------- Interest Parsing ----------
 def _parse_interest_entries_from_html_table(content):
@@ -2469,28 +2756,76 @@ def _parse_interest_entries_from_csv(content):
     return sorted(result, key=lambda x: x['date'])
 
 # ---------- Settings ----------
+@app.route("/api/theme", methods=["POST"])
+def api_set_theme():
+    """Update only the theme setting without touching any other user settings."""
+    payload = request.get_json(silent=True) if request.is_json else request.form
+    new_theme = str((payload or {}).get("theme") or "").strip().lower()
+    if new_theme not in {"dark", "light"}:
+        return jsonify({"ok": False, "error": "Theme must be 'dark' or 'light'"}), 400
+    set_setting("theme", new_theme)
+    return jsonify({"ok": True, "theme": new_theme})
+
+
 @app.route("/settings", methods=["GET", "POST"])
 def settings():
-    keys = ["starting_capital", "daily_loss_limit_pct", "max_trades_per_day",
-            "max_consecutive_losses", "monthly_goal",
-            "obsidian_export_enabled", "theme"]
+    keys = [
+        "starting_capital", "daily_loss_limit_pct", "max_trades_per_day",
+        "max_consecutive_losses", "monthly_goal",
+        "obsidian_export_enabled", "theme",
+    ]
+    float_keys = {"starting_capital", "monthly_goal", "daily_loss_limit_pct"}
+    int_keys = {"max_trades_per_day", "max_consecutive_losses"}
+
     if request.method == "POST":
         for k in keys:
-            v = request.form.get(k, "").strip()
             if k == "obsidian_export_enabled":
-                v = "1" if request.form.get(k) == "on" else "0"
-            elif v == "":
-                v = SETTINGS_DEFAULTS.get(k, "")
-            if k in ("starting_capital", "monthly_goal"):
+                # Only update checkbox when this is a full settings form submission
+                if "starting_capital" in request.form or "obsidian_export_present" in request.form:
+                    v = "1" if request.form.get(k) in {"on", "1", "true"} else "0"
+                    set_setting(k, v)
+                continue
+            if k not in request.form:
+                continue
+            v = request.form.get(k, "").strip()
+            if v == "":
+                # Preserve existing setting instead of wiping back to default
+                continue
+            if k in float_keys:
                 try:
                     v = str(float(v))
-                except Exception:
-                    v = str(float(SETTINGS_DEFAULTS.get(k, "0")))
+                except ValueError:
+                    continue
+            elif k in int_keys:
+                try:
+                    v = str(max(1, int(float(v))))
+                except ValueError:
+                    continue
+            elif k == "theme" and v not in {"dark", "light"}:
+                continue
             set_setting(k, v)
+
+        # Optional IBKR Flex credentials update (token only replaced when non-empty)
+        if "v3_ibkr_query_id" in request.form or "v3_ibkr_token" in request.form:
+            existing_token, existing_query_id = _get_flex_credentials()
+            new_token = (request.form.get("v3_ibkr_token") or "").strip() or existing_token
+            new_query_id = (request.form.get("v3_ibkr_query_id") or "").strip()
+            if not new_query_id and existing_query_id and not request.form.get("v3_ibkr_query_id"):
+                new_query_id = existing_query_id
+            if (request.form.get("v3_ibkr_token") or "").strip() or new_query_id != existing_query_id:
+                _save_flex_credentials(new_token, new_query_id)
+
         flash("Settings saved ✅", "success")
         return redirect(url_for("settings"))
+
     current = {k: get_setting(k, SETTINGS_DEFAULTS.get(k, "")) for k in keys}
-    return render_template("settings.html", s=current)
+    flex_token, flex_query_id = _get_flex_credentials()
+    return render_template(
+        "settings.html",
+        s=current,
+        flex_configured=bool(flex_token and flex_query_id),
+        flex_query_id=flex_query_id,
+    )
 
 
 @app.route("/interest-history")
@@ -2564,14 +2899,37 @@ def import_csv():
 # ---------- Export ----------
 @app.route("/export.csv")
 def export_csv():
-    rows = get_db().execute("SELECT * FROM trades ORDER BY entry_datetime").fetchall()
+    db = get_db()
+    _ensure_auxiliary_tables(db)
+    rows = db.execute(
+        """
+        SELECT
+            t.id, t.symbol, t.direction, t.entry_datetime, t.exit_datetime,
+            t.entry_price, t.exit_price, t.quantity, t.ib_commission,
+            j.setup, j.emotion, j.market, j.stop_loss, j.take_profit,
+            j.followed_plan, j.rating, j.tags, j.notes
+        FROM trades t
+        LEFT JOIN trade_journal j ON j.trade_id = t.id
+        ORDER BY t.entry_datetime ASC, t.id ASC
+        """
+    ).fetchall()
     output = io.StringIO()
     if rows:
-        writer = csv.DictWriter(output, fieldnames=rows[0].keys())
+        fieldnames = list(rows[0].keys()) + ["pnl_abs", "pnl_pct", "r_multiple"]
+        writer = csv.DictWriter(output, fieldnames=fieldnames)
         writer.writeheader()
-        for r in rows: writer.writerow(dict(r))
-    return Response(output.getvalue(), mimetype="text/csv",
-        headers={"Content-Disposition": "attachment;filename=trades.csv"})
+        for r in rows:
+            td = trade_to_dict(r)
+            out_row = dict(r)
+            out_row["pnl_abs"] = round(td["pnl_abs"], 2) if td["pnl_abs"] is not None else ""
+            out_row["pnl_pct"] = round(td["pnl_pct"], 2) if td["pnl_pct"] is not None else ""
+            out_row["r_multiple"] = round(td["r_multiple"], 2) if td["r_multiple"] is not None else ""
+            writer.writerow(out_row)
+    return Response(
+        output.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment;filename=trades.csv"},
+    )
 
 @app.route("/backup.zip")
 def backup_zip():

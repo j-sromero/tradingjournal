@@ -4,6 +4,8 @@ Fetches and parses economic events from https://finviz.com/calendar/economic
 """
 
 import json
+import threading
+import time
 from datetime import datetime, date
 
 import requests
@@ -21,18 +23,63 @@ HEADERS = {
 
 IMPORTANCE_LABELS = {1: "Low", 2: "Medium", 3: "High"}
 
+_CALENDAR_CACHE: dict[str, tuple[float, dict]] = {}
+_CALENDAR_CACHE_LOCK = threading.Lock()
+_CALENDAR_TTL_SECONDS = 3600       # 1 hour fresh cache
+_CALENDAR_STALE_TTL_SECONDS = 21600  # 6 hour stale fallback on network errors
 
-def fetch_calendar_data(url: str = CALENDAR_URL) -> dict:
+
+def clear_calendar_cache() -> None:
+    """Clear the in-memory Finviz calendar cache."""
+    with _CALENDAR_CACHE_LOCK:
+        _CALENDAR_CACHE.clear()
+
+
+def fetch_calendar_data(
+    url: str = CALENDAR_URL,
+    *,
+    use_cache: bool = True,
+    force_refresh: bool = False,
+) -> dict:
     """Fetch the Finviz calendar page and extract the embedded JSON data."""
-    response = requests.get(url, headers=HEADERS, timeout=15)
-    response.raise_for_status()
+    now = time.time()
+    cached = None
+    if use_cache:
+        with _CALENDAR_CACHE_LOCK:
+            cached = _CALENDAR_CACHE.get(url)
+        if cached and not force_refresh and (now - cached[0]) < _CALENDAR_TTL_SECONDS:
+            return cached[1]
 
-    soup = BeautifulSoup(response.text, "html.parser")
-    script_tag = soup.find("script", {"id": "route-init-data", "type": "application/json"})
-    if not script_tag:
-        raise ValueError("Could not find 'route-init-data' script tag in the page.")
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=15)
+        response.raise_for_status()
 
-    return json.loads(script_tag.string)
+        soup = BeautifulSoup(response.text, "html.parser")
+        script_tag = soup.find("script", {"id": "route-init-data", "type": "application/json"})
+        if not script_tag or not script_tag.string:
+            raise ValueError("Could not find 'route-init-data' script tag in the page.")
+
+        data = json.loads(script_tag.string)
+        if use_cache:
+            with _CALENDAR_CACHE_LOCK:
+                _CALENDAR_CACHE[url] = (now, data)
+        return data
+    except Exception:
+        if use_cache and cached and (now - cached[0]) < _CALENDAR_STALE_TTL_SECONDS:
+            return cached[1]
+        raise
+
+
+def _parse_event_datetime(dt_str: str | None) -> datetime | None:
+    if not dt_str:
+        return None
+    normalized = str(dt_str).strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
 
 
 def parse_entries(raw_data: dict) -> list[dict]:
@@ -41,8 +88,12 @@ def parse_entries(raw_data: dict) -> list[dict]:
     parsed = []
 
     for entry in entries:
-        dt_str = entry.get("date")
-        dt = datetime.fromisoformat(dt_str) if dt_str else None
+        dt = _parse_event_datetime(entry.get("date"))
+        importance = entry.get("importance", 1)
+        try:
+            importance = int(importance)
+        except (TypeError, ValueError):
+            importance = 1
 
         parsed.append({
             "calendar_id": entry.get("calendarId"),
@@ -57,8 +108,8 @@ def parse_entries(raw_data: dict) -> list[dict]:
             "previous": entry.get("previous"),
             "forecast": entry.get("forecast"),
             "te_forecast": entry.get("teforecast"),
-            "importance": entry.get("importance", 1),
-            "importance_label": IMPORTANCE_LABELS.get(entry.get("importance", 1), "Low"),
+            "importance": importance,
+            "importance_label": IMPORTANCE_LABELS.get(importance, "Low"),
             "is_higher_positive": entry.get("isHigherPositive"),
             "all_day": entry.get("allDay", False),
         })
@@ -79,7 +130,10 @@ def filter_by_date(entries: list[dict], target_date: date) -> list[dict]:
 def group_by_date(entries: list[dict]) -> dict[date, list[dict]]:
     """Group events by date, preserving chronological order."""
     groups: dict[date, list[dict]] = {}
-    for entry in sorted(entries, key=lambda e: e["datetime"] or datetime.min):
+    for entry in sorted(
+        (e for e in entries if e.get("date") is not None),
+        key=lambda e: (e["date"], e["time"] or ""),
+    ):
         d = entry["date"]
         groups.setdefault(d, []).append(entry)
     return groups

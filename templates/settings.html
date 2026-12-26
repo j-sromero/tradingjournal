@@ -2,18 +2,33 @@
 {% block content %}
 <h1>⚙️ Settings</h1>
 <form method="post" class="trade-form card">
+  <input type="hidden" name="obsidian_export_present" value="1">
   <fieldset>
     <legend>💰 Account</legend>
     <label>Starting capital ($)<input type="number" step="any" name="starting_capital" value="{{ s.starting_capital }}"></label>
     <label>Monthly P&amp;L goal ($)<input type="number" step="any" name="monthly_goal" value="{{ s.monthly_goal }}"></label>
-    <p class="muted">Interest entries are auto-parsed from CSV imports (USD Credit Interest and Withholding rows).</p>
+    <p class="muted">Interest entries are auto-parsed from IBKR statement imports (USD Credit Interest and Withholding rows).</p>
   </fieldset>
 
   <fieldset>
     <legend>🚨 Risk Rules</legend>
     <label>Daily loss limit (% of account)<input type="number" step="0.1" name="daily_loss_limit_pct" value="{{ s.daily_loss_limit_pct }}"></label>
-    <label>Max trades per day<input type="number" name="max_trades_per_day" value="{{ s.max_trades_per_day }}"></label>
-    <label>Max consecutive losses before warning<input type="number" name="max_consecutive_losses" value="{{ s.max_consecutive_losses }}"></label>
+    <label>Max trades per day<input type="number" min="1" name="max_trades_per_day" value="{{ s.max_trades_per_day }}"></label>
+    <label>Max consecutive losses before warning<input type="number" min="1" name="max_consecutive_losses" value="{{ s.max_consecutive_losses }}"></label>
+  </fieldset>
+
+  <fieldset>
+    <legend>🔗 IBKR Flex Query Credentials</legend>
+    <p class="muted" style="margin-top:0;">
+      Status:
+      {% if flex_configured %}
+        <strong class="pos">Configured ✅</strong>
+      {% else %}
+        <strong class="neg">Not configured</strong>
+      {% endif %}
+    </p>
+    <label>Flex Query ID<input type="text" name="v3_ibkr_query_id" value="{{ flex_query_id or '' }}" placeholder="e.g. 123456"></label>
+    <label>Flex Token <span class="muted">(leave blank to keep existing token)</span><input type="password" name="v3_ibkr_token" autocomplete="new-password" placeholder="{{ '•••••••• (saved)' if flex_configured else 'Enter IBKR Flex Web Service token' }}"></label>
   </fieldset>
 
   <fieldset>
@@ -22,7 +37,7 @@
       <input type="checkbox" name="obsidian_export_enabled" {% if s.obsidian_export_enabled == '1' %}checked{% endif %}>
       Auto-create a Markdown note for each trade in <code>obsidian_notes/</code>
     </label>
-    <p class="muted">Tip: place this app inside your Obsidian vault to access notes directly. Notes are regenerated each time you save the trade.</p>
+    <p class="muted">Notes are regenerated automatically whenever you save a trade journal on the Trade Chart page.</p>
   </fieldset>
 
   <fieldset>
